@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleIdentifier</key>
+	<string>local.mc3000-monitor</string>
+	<key>CFBundleName</key>
+	<string>MC3000 Monitor</string>
+	<key>NSBluetoothAlwaysUsageDescription</key>
+	<string>MC3000 Monitor uses Bluetooth to find your SkyRC MC3000 charger, send programs and show live readings.</string>
+</dict>
+</plist>

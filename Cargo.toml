@@ -1,0 +1,33 @@
+[package]
+name = "mc3000-monitor"
+version = "0.1.0"
+edition = "2021"
+description = "Desktop monitor and program editor for the SkyRC MC3000 battery charger (USB and Bluetooth)"
+license = "MIT"
+readme = "README.md"
+keywords = ["skyrc", "mc3000", "battery", "charger", "bluetooth"]
+categories = ["hardware-support"]
+publish = false
+
+[[bin]]
+name = "mc3000-monitor"
+path = "src/main.rs"
+
+[dependencies]
+eframe = "0.31"
+hidapi = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+rfd = "0.15"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+ureq = { version = "2.12", features = ["json"] }
+btleplug = "0.11"
+futures = "0.3"
+uuid = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "time", "sync"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+winit = "0.30"
+
+[profile.release]
+opt-level = 2

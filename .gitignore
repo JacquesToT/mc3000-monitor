@@ -1,0 +1,7 @@
+/target
+.DS_Store
+/dist
+# Local screenshots
+/now.png
+/prog.png
+/shots
