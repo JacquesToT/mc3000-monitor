@@ -1544,7 +1544,10 @@ impl App {
                     None => {}
                 }
                 ui.add_space(10.0);
-                card(ui, |ui| self.photo_panel(ui));
+                // The result can be taller than the space under the list: let it scroll.
+                egui::ScrollArea::vertical().id_salt("photo").auto_shrink([false, false]).show(ui, |ui| {
+                    card(ui, |ui| self.photo_panel(ui));
+                });
             });
     }
 

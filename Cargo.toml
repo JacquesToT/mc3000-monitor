@@ -1,6 +1,6 @@
 [package]
 name = "mc3000-monitor"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2021"
 description = "Desktop monitor and program editor for the SkyRC MC3000 battery charger (USB and Bluetooth)"
 license = "MIT"
