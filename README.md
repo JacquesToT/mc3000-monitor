@@ -13,8 +13,11 @@ A native macOS app for the **SkyRC MC3000** universal battery charger. It shows 
 - **Program library**: create, copy, reorder, import and export programs. It covers all 10 battery types (LiIon, LiFe, LiIo4.35, NiMH, NiCd, NiZn, Eneloop, RAM, LTO, Na-ion) and all modes (Charge, Refresh, Storage / Break-in, Discharge, Cycle), using the terms from the charger's manual.
 - **Send programs to slots** and start or stop them, per slot over Bluetooth or all at once over USB.
 - **Cell detection**: shows whether a slot holds a cell and guesses its kind from the resting voltage. It warns when that doesn't match the slot's program.
+- **Drag and drop**: drag a program from the library onto a slot to put it there. It is sent when you press Send or Start.
+- **Safety checks**: warns about unusual settings (such as a charge current that is too high for the cell) and asks for confirmation before sending or starting. While charging, a red bar shows temperature, voltage and charger alarms, and can stop all slots automatically.
 - **Charger settings over Bluetooth**: temperature unit, beep, backlight, screensaver, fan and lowest input voltage. Factory reset and calibration reset are also available.
 - **Firmware check**: reads the firmware version from the charger and compares it with the newest version on skyrc.com.
+- **Recognise a cell with Claude** (optional): drop a photo of a battery and Claude suggests a program. This needs your own Anthropic API key, which is stored in the macOS Keychain.
 - **Export** readings as CSV.
 
 | Slot detail | Programs | Charger |

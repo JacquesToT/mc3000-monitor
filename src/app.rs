@@ -1,5 +1,7 @@
-use crate::library::{Library, Saved};
+use crate::claude::{self, CellReading};
+use crate::library::{AppSettings, Library, Saved};
 use crate::protocol::{self, ChargerSettings, Program, Status, CYCLE_MODES, MODE_CYCLE, TYPE_NAMES};
+use crate::safety::{self, SafetySettings, Warning, WarningKind};
 use crate::usb::{self, Cmd, Ev, LinkKind};
 use eframe::egui::{self, Color32, Pos2, RichText, Stroke, Vec2};
 use std::path::PathBuf;
@@ -10,7 +12,19 @@ const C_VOLT: Color32 = Color32::from_rgb(255, 210, 70);
 const C_CUR: Color32 = Color32::from_rgb(90, 200, 255);
 const C_CAP: Color32 = Color32::from_rgb(110, 220, 120);
 const C_TEMP: Color32 = Color32::from_rgb(255, 90, 90);
+const WARN: Color32 = Color32::from_rgb(255, 170, 50);
 const MAX_SAMPLES: usize = 864_000;
+
+/// A question the user has to answer before an action happens.
+#[derive(Clone)]
+enum Confirm {
+    /// Start all slots with a cell (None) or one slot. `monitor`: go to the Monitor tab afterwards.
+    Start { slot: Option<usize>, monitor: bool },
+    /// Send the programs of these slots to the charger.
+    Send { slots: Vec<usize> },
+    /// Delete this program from the library.
+    Delete(usize),
+}
 
 #[derive(PartialEq, Clone, Copy)]
 enum Tab {
@@ -62,6 +76,10 @@ impl Default for Slot {
     }
 }
 
+enum PhotoMsg {
+    Done(Result<CellReading, String>),
+}
+
 pub struct App {
     tab: Tab,
     tx: Sender<Cmd>,
@@ -77,11 +95,25 @@ pub struct App {
     log: Vec<String>,
     toast: Option<(String, f64)>,
     show_log: bool,
+    // Claude photo reader
+    api_key: String,
+    key_saved: bool,
+    model: String,
+    photo: Option<PathBuf>,
+    photo_busy: bool,
+    photo_rx: Option<Receiver<PhotoMsg>>,
+    reading: Option<CellReading>,
+    photo_error: Option<String>,
     // Charger settings (Bluetooth)
     settings: Option<ChargerSettings>,
     settings_edit: ChargerSettings,
     version: Option<(String, String)>,
     confirm_reset: Option<usize>,
+    confirm: Option<Confirm>,
+    app_settings: AppSettings,
+    alarms: safety::AlarmState,
+    /// Set when an alarm stopped all slots automatically (shown in the alarm bar).
+    auto_stopped: bool,
     /// Monitor: the slot shown large (clicked), or None for all four.
     detail: Option<usize>,
     // Firmware check
@@ -119,6 +151,7 @@ impl App {
             let _ = ctx_tx.send(Cmd::Bluetooth(true));
         }
 
+        let key = claude::load_key();
         let lib = Library::load();
         let selected = if lib.programs.is_empty() { None } else { Some(0) };
         let a = App {
@@ -142,10 +175,22 @@ impl App {
             log: Vec::new(),
             toast: None,
             show_log: false,
+            key_saved: key.is_some(),
+            api_key: key.unwrap_or_default(),
+            model: claude::DEFAULT_MODEL.to_string(),
+            photo: None,
+            photo_busy: false,
+            photo_rx: None,
+            reading: None,
+            photo_error: None,
             settings: None,
             settings_edit: ChargerSettings::default(),
             version: None,
             confirm_reset: None,
+            confirm: None,
+            app_settings: AppSettings::load(),
+            alarms: Default::default(),
+            auto_stopped: false,
             detail: std::env::args().position(|a| a == "--slot").and_then(|k| std::env::args().nth(k + 1)).and_then(|v| v.parse::<usize>().ok()).filter(|v| (1..=4).contains(v)).map(|v| v - 1),
             fw_latest: crate::firmware::Latest::known(),
             fw_rx: None,
@@ -185,7 +230,17 @@ impl App {
                 Ev::Connected(link) => {
                     let c = link.is_some();
                     let was_ble = self.ble.take().is_some();
+                    let was_busy = self.running
+                        || self.slots.iter().any(|s| s.status.as_ref().map_or(false, |x| matches!(x.state, 1..=3)));
                     self.connected = c;
+                    if !c && was_busy {
+                        let lost = safety::Alarm {
+                            slot: None,
+                            kind: safety::AlarmKind::ConnectionLost,
+                            text: "Connection to the charger lost while a slot was busy".into(),
+                        };
+                        self.alarms.raise(vec![lost], &self.app_settings.safety);
+                    }
                     if c {
                         for s in 0..4 {
                             self.send(Cmd::ReadProgram(s));
@@ -209,7 +264,7 @@ impl App {
                         }
                     }
                 }
-                Ev::Status(st) => self.on_status(st),
+                Ev::Status(st) => self.on_status(ctx, st),
                 Ev::WriteAck => self.say(ctx, "Program stored in the charger"),
                 Ev::Settings(st) => {
                     self.settings_edit = st.clone();
@@ -246,13 +301,27 @@ impl App {
                 }
             }
         }
+        if let Some(rx) = &self.photo_rx {
+            if let Ok(PhotoMsg::Done(r)) = rx.try_recv() {
+                self.photo_busy = false;
+                self.photo_rx = None;
+                match r {
+                    Ok(reading) => {
+                        self.reading = Some(reading);
+                        self.photo_error = None;
+                    }
+                    Err(e) => self.photo_error = Some(e),
+                }
+            }
+        }
     }
 
-    fn on_status(&mut self, st: Status) {
+    fn on_status(&mut self, ctx: &egui::Context, st: Status) {
         let i = st.slot as usize;
         if i >= 4 {
             return;
         }
+        let live = safety::check_live(self.slots[i].program.as_ref(), &st, &self.app_settings.safety);
         let slot = &mut self.slots[i];
         if st.state > 0 && st.state < 128 {
             // One sample per status read (once a second per slot), on a continuous time axis.
@@ -297,6 +366,50 @@ impl App {
             } else {
                 self.idle_reads = 0;
             }
+        }
+        if self.alarms.raise(live, &self.app_settings.safety) {
+            self.auto_stopped = true;
+            self.stop(ctx);
+        }
+    }
+
+    /// The red bar under the top bar: one line per active alarm, until dismissed.
+    fn alarm_bar(&mut self, ctx: &egui::Context) {
+        if self.alarms.active().is_empty() {
+            return;
+        }
+        let lines: Vec<String> = self
+            .alarms
+            .active()
+            .iter()
+            .map(|a| match a.slot {
+                Some(s) => format!("Slot {}: {}", s + 1, a.text),
+                None => a.text.clone(),
+            })
+            .collect();
+        let mut dismiss = false;
+        egui::TopBottomPanel::top("alarm")
+            .frame(egui::Frame::default().fill(Color32::from_rgb(150, 40, 40)).inner_margin(egui::Margin::symmetric(10, 8)))
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.vertical(|ui| {
+                        for l in &lines {
+                            ui.add(egui::Label::new(RichText::new(format!("⚠ {l}")).strong().color(Color32::WHITE)).wrap());
+                        }
+                        if self.auto_stopped {
+                            ui.label(RichText::new("All slots were stopped.").color(Color32::WHITE));
+                        }
+                    });
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.button("Dismiss").clicked() {
+                            dismiss = true;
+                        }
+                    });
+                });
+            });
+        if dismiss {
+            self.alarms.dismiss_all();
+            self.auto_stopped = false;
         }
     }
 
@@ -370,6 +483,147 @@ impl App {
         self.say(ctx, "Stopped");
     }
 
+    /// Warnings for the program in slot `i`, with the slot's measured status when connected.
+    fn slot_warnings(&self, i: usize) -> Vec<Warning> {
+        let Some(p) = &self.slots[i].program else { return Vec::new() };
+        let st = if self.can_send() { self.slots[i].status.as_ref() } else { None };
+        safety::check_program(p, st, &self.app_settings.safety)
+    }
+
+    /// The slots a start would run: the one slot, or every slot with a cell (over USB, with
+    /// no status yet, every slot with a program).
+    fn start_targets(&self, slot: Option<usize>) -> Vec<usize> {
+        match slot {
+            Some(i) => vec![i],
+            None => (0..4)
+                .filter(|&i| match &self.slots[i].status {
+                    Some(st) => st.mv >= 200 || (st.state > 0 && st.state < 128),
+                    None => self.connected && self.slots[i].program.is_some(),
+                })
+                .collect(),
+        }
+    }
+
+    /// Ask for confirmation before starting (the start itself runs after "Start").
+    fn request_start(&mut self, ctx: &egui::Context, slot: Option<usize>, monitor: bool) {
+        // Nothing to confirm when the start only reports why it cannot happen.
+        if slot.is_none() && (!self.can_send() || (!self.connected && self.start_targets(None).is_empty())) {
+            self.start(ctx);
+            return;
+        }
+        self.confirm = Some(Confirm::Start { slot, monitor });
+    }
+
+    fn do_send(&mut self, slots: &[usize]) {
+        for &i in slots {
+            if let Some(p) = self.slots[i].program.clone() {
+                self.send(Cmd::WriteProgram(i as u8, p));
+                self.slots[i].unsent = false;
+            }
+        }
+    }
+
+    /// Send straight away, or ask first when a program has warnings.
+    fn request_send(&mut self, slots: Vec<usize>) {
+        if slots.iter().any(|&i| !self.slot_warnings(i).is_empty()) {
+            self.confirm = Some(Confirm::Send { slots });
+        } else {
+            self.do_send(&slots);
+        }
+    }
+
+    /// The confirmation window; drawn from `update`, so it works on every tab.
+    fn confirm_window(&mut self, ctx: &egui::Context) {
+        let Some(c) = self.confirm.clone() else { return };
+        let describe = |this: &Self, i: usize| -> (String, Vec<Warning>) {
+            let text = match &this.slots[i].program {
+                Some(p) => format!("Slot {}  {}", i + 1, p.summary()),
+                None => format!("Slot {}  (program not known)", i + 1),
+            };
+            (text, this.slot_warnings(i))
+        };
+        match &c {
+            Confirm::Start { slot, .. } => {
+                let rows: Vec<_> = self.start_targets(*slot).into_iter().map(|i| describe(self, i)).collect();
+                let warn = rows.iter().any(|r| !r.1.is_empty());
+                let intro = if rows.is_empty() { "The charger starts every slot with the program stored in it." } else { "These slots will start:" };
+                self.draw_confirm(ctx, "Start charging?", intro, &rows, if warn { "Start anyway" } else { "Start" }, warn, c.clone());
+            }
+            Confirm::Send { slots } => {
+                let rows: Vec<_> = slots.iter().map(|&i| describe(self, i)).collect();
+                self.draw_confirm(ctx, "Send to the charger?", "These programs are sent to the charger:", &rows, "Send anyway", true, c.clone());
+            }
+            Confirm::Delete(i) => {
+                let Some(s) = self.lib.programs.get(*i) else {
+                    self.confirm = None;
+                    return;
+                };
+                let title = format!("Delete ‘{}’?", s.name);
+                self.draw_confirm(ctx, &title, "This program is removed from the library.", &[], "Delete", true, c.clone());
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_confirm(
+        &mut self,
+        ctx: &egui::Context,
+        title: &str,
+        intro: &str,
+        rows: &[(String, Vec<Warning>)],
+        ok_label: &str,
+        danger: bool,
+        c: Confirm,
+    ) {
+        let (mut go, mut cancel) = (false, false);
+        egui::Window::new(title)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .show(ctx, |ui| {
+                ui.set_max_width(460.0);
+                ui.label(intro);
+                for (text, warnings) in rows {
+                    ui.add_space(4.0);
+                    ui.label(RichText::new(text).monospace());
+                    warning_lines(ui, warnings);
+                }
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    let fill = if danger { Color32::from_rgb(190, 60, 60) } else { Color32::from_rgb(40, 150, 80) };
+                    if ui.add(egui::Button::new(RichText::new(ok_label).color(Color32::WHITE)).fill(fill)).clicked() {
+                        go = true;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        cancel = true;
+                    }
+                });
+            });
+        if go || cancel {
+            self.confirm = None;
+        }
+        if !go {
+            return;
+        }
+        match c {
+            Confirm::Start { slot: None, monitor } => {
+                self.start(ctx);
+                if monitor && self.running {
+                    self.tab = Tab::Monitor;
+                }
+            }
+            Confirm::Start { slot: Some(i), .. } => self.start_slot(ctx, i),
+            Confirm::Send { slots } => self.do_send(&slots),
+            Confirm::Delete(i) => {
+                if i < self.lib.programs.len() {
+                    self.lib.programs.remove(i);
+                    self.selected = if self.lib.programs.is_empty() { None } else { Some(i.min(self.lib.programs.len() - 1)) };
+                    self.save_lib(ctx);
+                }
+            }
+        }
+    }
+
     // ---------- top bar ----------
     fn top_bar(&mut self, ctx: &egui::Context) {
         egui::TopBottomPanel::top("top")
@@ -397,6 +651,7 @@ impl App {
                         .changed()
                     {
                         crate::library::set_auto_bluetooth(self.bt_on);
+                        self.app_settings.auto_bluetooth = self.bt_on;
                         #[cfg(target_os = "macos")]
                         if self.bt_on && !crate::macapp::in_bundle() {
                             // macOS kills a bare program on its first Bluetooth call: reopen as an app.
@@ -444,7 +699,7 @@ impl App {
                             if self.running {
                                 self.stop(ctx);
                             } else {
-                                self.start(ctx);
+                                self.request_start(ctx, None, false);
                             }
                         }
                         if self.running {
@@ -486,6 +741,8 @@ impl App {
                 });
 
                 let ui = &mut cols[1];
+                card(ui, |ui| self.safety_card(ui));
+                ui.add_space(8.0);
                 card(ui, |ui| {
                     ui.label(RichText::new("Error messages").size(17.0).strong());
                     ui.add_space(6.0);
@@ -556,6 +813,36 @@ impl App {
             if close {
                 self.confirm_reset = None;
             }
+        }
+    }
+
+    fn safety_card(&mut self, ui: &mut egui::Ui) {
+        ui.label(RichText::new("Safety").size(17.0).strong());
+        ui.add_space(6.0);
+        let s = &mut self.app_settings.safety;
+        let mut changed = false;
+        let field_w = (ui.available_width() - 150.0 - 12.0).max(160.0);
+        ui.spacing_mut().slider_width = field_w - 92.0 - ui.spacing().item_spacing.x;
+        egui::Grid::new("safety").num_columns(2).spacing([12.0, 8.0]).min_col_width(150.0).show(ui, |ui| {
+            ui.label(RichText::new("Alarm temperature").color(Color32::LIGHT_GRAY))
+                .on_hover_text("A running slot raises an alarm above this temperature, and programs with a higher cut temperature get a warning");
+            changed |= ui.add(egui::Slider::new(&mut s.alarm_temp_c, 40..=70).suffix(" °C")).changed();
+            ui.end_row();
+            ui.label(RichText::new("Maximum charge rate").color(Color32::LIGHT_GRAY))
+                .on_hover_text("Programs with a charge or discharge current above this many C of the capacity get a warning");
+            changed |= ui.add(egui::Slider::new(&mut s.max_c_rate, 0.5..=3.0).step_by(0.1).fixed_decimals(1).suffix(" C")).changed();
+            ui.end_row();
+        });
+        ui.add_space(4.0);
+        changed |= ui.checkbox(&mut s.auto_stop, "Stop all slots automatically on a temperature or voltage alarm").changed();
+        ui.label(
+            RichText::new("This stops all four slots, not just the one with the alarm. It only works while this Mac is awake and connected to the charger.")
+                .small()
+                .color(Color32::GRAY),
+        );
+        if changed {
+            s.clamp();
+            self.app_settings.save();
         }
     }
 
@@ -851,7 +1138,7 @@ impl App {
         });
 
         match action {
-            Some(true) => self.start_slot(&ctx, i),
+            Some(true) => self.request_start(&ctx, Some(i), false),
             Some(false) => self.stop_slot(&ctx, i),
             None => {}
         }
@@ -1005,7 +1292,9 @@ impl App {
         // or the slot is busy.
         let has_cell = slot.status.as_ref().map_or(false, |st| st.mv >= 200 || (st.state > 0 && st.state < 128));
         let busy = slot.status.as_ref().map_or(false, |st| st.state > 0 && st.state < 4);
-        let (fill, stroke) = if has_cell {
+        let (fill, stroke) = if self.alarms.has(i) {
+            (Color32::from_rgb(48, 28, 28), Stroke::new(3.0_f32, Color32::from_rgb(220, 60, 60)))
+        } else if has_cell {
             (Color32::from_rgb(40, 34, 26), Stroke::new(2.5_f32, ACCENT))
         } else {
             (Color32::from_rgb(24, 26, 30), ui.style().visuals.widgets.noninteractive.bg_stroke)
@@ -1112,7 +1401,7 @@ impl App {
             self.detail = Some(i);
         }
         match action {
-            Some(true) => self.start_slot(&ctx, i),
+            Some(true) => self.request_start(&ctx, Some(i), false),
             Some(false) => self.stop_slot(&ctx, i),
             None => {}
         }
@@ -1183,6 +1472,21 @@ impl App {
                                 if r.clicked() || r.secondary_clicked() {
                                     self.selected = Some(i);
                                 }
+                                // Drag a program onto a slot card (see `slots_panel`).
+                                r.dnd_set_drag_payload(DragProgram(i));
+                                if r.dragged() {
+                                    if let Some(pos) = ctx.pointer_interact_pos() {
+                                        egui::Area::new(egui::Id::new("drag_program"))
+                                            .order(egui::Order::Tooltip)
+                                            .fixed_pos(pos + Vec2::new(12.0, 12.0))
+                                            .interactable(false)
+                                            .show(ctx, |ui| {
+                                                egui::Frame::popup(ui.style()).show(ui, |ui| {
+                                                    ui.label(RichText::new(&self.lib.programs[i].name).strong());
+                                                });
+                                            });
+                                    }
+                                }
                                 r.context_menu(|ui| {
                                     ui.set_min_width(170.0);
                                     if ui.button("Copy").clicked() {
@@ -1234,15 +1538,13 @@ impl App {
                         self.selected = Some(b);
                         self.save_lib(ctx);
                     }
-                    Some(LibAction::Delete(i)) => {
-                        self.lib.programs.remove(i);
-                        self.selected = if self.lib.programs.is_empty() { None } else { Some(i.min(self.lib.programs.len() - 1)) };
-                        self.save_lib(ctx);
-                    }
+                    Some(LibAction::Delete(i)) => self.confirm = Some(Confirm::Delete(i)),
                     Some(LibAction::Import) => self.import_lib(ctx),
                     Some(LibAction::Export) => self.export_lib(ctx),
                     None => {}
                 }
+                ui.add_space(10.0);
+                card(ui, |ui| self.photo_panel(ui));
             });
     }
 
@@ -1283,6 +1585,104 @@ impl App {
         }
     }
 
+    fn photo_panel(&mut self, ui: &mut egui::Ui) {
+        ui.label(RichText::new("📷 Recognise a cell with Claude").strong());
+        if !self.key_saved {
+            ui.label(RichText::new("Enter your Anthropic API key once:").small());
+            ui.add(egui::TextEdit::singleline(&mut self.api_key).password(true).hint_text("sk-ant-…").desired_width(f32::INFINITY));
+            if ui.button("Save key in Keychain").clicked() {
+                match claude::save_key(&self.api_key) {
+                    Ok(_) => self.key_saved = !self.api_key.trim().is_empty(),
+                    Err(e) => self.photo_error = Some(format!("Saving failed: {e}")),
+                }
+            }
+            return;
+        }
+        let hovering = ui.ctx().input(|i| !i.raw.hovered_files.is_empty());
+        let drop = egui::Frame::group(ui.style())
+            .fill(if hovering { ACCENT.linear_multiply(0.25) } else { Color32::from_rgb(30, 32, 36) })
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.vertical_centered(|ui| {
+                    match &self.photo {
+                        Some(p) => ui.label(p.file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_default()),
+                        None => ui.label("Drop a photo of the cell here"),
+                    };
+                    if ui.button("Choose photo…").clicked() {
+                        if let Some(p) = rfd::FileDialog::new()
+                            .add_filter("Photo", &["jpg", "jpeg", "png", "heic", "heif"])
+                            .pick_file()
+                        {
+                            self.photo = Some(p);
+                            self.reading = None;
+                        }
+                    }
+                });
+            });
+        let _ = drop;
+        ui.horizontal(|ui| {
+            let can = self.photo.is_some() && !self.photo_busy;
+            if ui.add_enabled(can, egui::Button::new("Read label")).clicked() {
+                self.read_photo(ui.ctx());
+            }
+            if self.photo_busy {
+                ui.spinner();
+                ui.label("Claude is looking…");
+            }
+        });
+        if let Some(e) = &self.photo_error {
+            ui.colored_label(C_TEMP, e);
+        }
+        if let Some(r) = self.reading.clone() {
+            ui.label(RichText::new(format!(
+                "{} · {} · {} mAh{}",
+                if r.brand_model.is_empty() { "unknown" } else { &r.brand_model },
+                r.chemistry,
+                r.capacity_mah.map(|c| c.to_string()).unwrap_or("?".into()),
+                r.nominal_voltage.map(|v| format!(" · {v:.2} V")).unwrap_or_default()
+            )).strong());
+            if !r.notes.is_empty() {
+                ui.label(RichText::new(format!("{} (confidence: {})", r.notes, r.confidence)).small());
+            }
+            if ui.button("Create program for this cell").clicked() {
+                let prog = r.to_program(&Program::default());
+                let base = if r.brand_model.is_empty() { "Cell from photo".to_string() } else { r.brand_model.clone() };
+                let name = self.lib.unique_name(&base);
+                self.lib.programs.push(Saved { name, note: r.notes.clone(), program: prog });
+                self.selected = Some(self.lib.programs.len() - 1);
+                let ctx = ui.ctx().clone();
+                self.save_lib(&ctx);
+                self.say(&ctx, "Program created – check the values");
+            }
+        }
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Model").small());
+            let w = (ui.available_width() - 112.0).max(60.0);
+            ui.add(egui::TextEdit::singleline(&mut self.model).desired_width(w).font(egui::TextStyle::Small));
+            if ui.small_button("Forget key").clicked() {
+                let _ = claude::save_key("");
+                self.api_key.clear();
+                self.key_saved = false;
+            }
+        });
+    }
+
+    fn read_photo(&mut self, ctx: &egui::Context) {
+        let Some(path) = self.photo.clone() else { return };
+        let key = self.api_key.clone();
+        let model = self.model.trim().to_string();
+        let (tx, rx) = channel();
+        self.photo_rx = Some(rx);
+        self.photo_busy = true;
+        self.photo_error = None;
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let r = claude::read_cell(&path, &key, &model);
+            let _ = tx.send(PhotoMsg::Done(r));
+            ctx.request_repaint();
+        });
+    }
+
     fn programs(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
         egui::ScrollArea::vertical().id_salt("progscroll").auto_shrink([false, false]).show(ui, |ui| {
@@ -1294,7 +1694,7 @@ impl App {
                     ui.add_space(6.0);
                     if let Some(i) = self.selected {
                         let saved = &mut self.lib.programs[i];
-                        if program_editor(ui, saved) {
+                        if program_editor(ui, saved, &self.app_settings.safety) {
                             self.save_lib(&ctx);
                         }
                     } else {
@@ -1364,7 +1764,7 @@ impl App {
             return None;
         }
         let help = "The MC3000 cannot measure what kind of cell it is. This is a guess from the resting voltage; \
-                    check the label on the cell.";
+                    check the label on the cell (or use Recognise a cell with Claude).";
         let prog_type = self.slots[i].program.as_ref().map(|p| p.batt_type).unwrap_or(st.batt_type);
         if !types.is_empty() && !types.contains(&prog_type) {
             let prog = TYPE_NAMES[prog_type.min(protocol::MAX_TYPE) as usize];
@@ -1380,14 +1780,8 @@ impl App {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let any_unsent = self.slots.iter().any(|s| s.unsent);
                 if ui.add_enabled(self.can_send() && any_unsent, egui::Button::new("Send changes")).clicked() {
-                    for i in 0..4 {
-                        if self.slots[i].unsent {
-                            if let Some(p) = self.slots[i].program.clone() {
-                                self.send(Cmd::WriteProgram(i as u8, p));
-                                self.slots[i].unsent = false;
-                            }
-                        }
-                    }
+                    let slots: Vec<usize> = (0..4).filter(|&i| self.slots[i].unsent && self.slots[i].program.is_some()).collect();
+                    self.request_send(slots);
                 }
                 if ui
                     .add_enabled(self.connected, egui::Button::new("⟲ Read all"))
@@ -1405,7 +1799,7 @@ impl App {
         for i in 0..4 {
             let occupied = self.can_send()
                 && self.slots[i].status.as_ref().map_or(false, |st| st.mv >= 200 || (st.state > 0 && st.state < 128));
-            egui::Frame::default()
+            let card = egui::Frame::default()
                 .fill(if occupied { Color32::from_rgb(40, 34, 26) } else { Color32::from_rgb(30, 32, 37) })
                 .stroke(if occupied { Stroke::new(1.5_f32, ACCENT) } else { ui.style().visuals.widgets.noninteractive.bg_stroke })
                 .corner_radius(6.0)
@@ -1425,6 +1819,15 @@ impl App {
                         }
                     });
                     self.slot_cell_line(ui, i);
+                    // The voltage mismatch is already shown in the cell line.
+                    let warnings: Vec<Warning> =
+                        self.slot_warnings(i).into_iter().filter(|w| w.kind != WarningKind::CellVoltageMismatch).collect();
+                    if !warnings.is_empty() {
+                        ui.horizontal(|ui| {
+                            ui.add_space(26.0);
+                            ui.vertical(|ui| warning_lines(ui, &warnings));
+                        });
+                    }
                     ui.horizontal(|ui| {
                         ui.add_space(26.0);
                         if ui.add_enabled(self.connected, egui::Button::new("Read")).on_disabled_hover_text("Needs the USB cable").clicked() {
@@ -1432,9 +1835,7 @@ impl App {
                         }
                         let has = self.slots[i].program.is_some();
                         if ui.add_enabled(self.can_send() && has, egui::Button::new("Send")).clicked() {
-                            let p = self.slots[i].program.clone().unwrap();
-                            self.send(Cmd::WriteProgram(i as u8, p));
-                            self.slots[i].unsent = false;
+                            self.request_send(vec![i]);
                         }
                         if ui.add_enabled(has, egui::Button::new("Save to library")).clicked() {
                             let p = self.slots[i].program.clone().unwrap();
@@ -1471,6 +1872,21 @@ impl App {
                         }
                     }
                 });
+            // Drop target for a program dragged from the library.
+            if card.response.dnd_hover_payload::<DragProgram>().is_some() {
+                ui.painter().rect_stroke(card.response.rect, 6.0, Stroke::new(2.5_f32, ACCENT), egui::StrokeKind::Inside);
+            }
+            if let Some(d) = card.response.dnd_release_payload::<DragProgram>() {
+                let running = self.slots[i].busy
+                    || self.slots[i].status.as_ref().map_or(false, |st| st.state > 0 && st.state < 4);
+                if running {
+                    self.say(ctx, format!("Slot {} is busy – stop it before changing its program", i + 1));
+                } else if let Some(saved) = self.lib.programs.get(d.0) {
+                    self.slots[i].program = Some(saved.program.clone());
+                    self.slots[i].unsent = true;
+                    self.say(ctx, "Copied – press ‘Send changes’ or ‘Start’");
+                }
+            }
             ui.add_space(4.0);
         }
         ui.add_space(4.0);
@@ -1502,10 +1918,7 @@ impl App {
             if self.running {
                 self.stop(ctx);
             } else {
-                self.start(ctx);
-                if self.running {
-                    self.tab = Tab::Monitor;
-                }
+                self.request_start(ctx, None, true);
             }
         }
         ui.add_space(2.0);
@@ -1567,6 +1980,14 @@ const ONLY_ON_CHARGER: [&str; 12] = [
     "Battery IR measuring and dummy charge current",
 ];
 
+/// One orange line per warning (long texts wrap).
+fn warning_lines(ui: &mut egui::Ui, warnings: &[Warning]) {
+    for w in warnings {
+        let t = RichText::new(format!("⚠ {}", w.text)).size(12.5).color(WARN);
+        ui.add(egui::Label::new(t).wrap());
+    }
+}
+
 /// A panel with the same fill, border, corners and padding everywhere.
 fn card<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
     egui::Frame::default()
@@ -1581,10 +2002,13 @@ fn card<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
         .inner
 }
 
+/// Drag-and-drop payload: index of a library program being dragged to a slot.
+struct DragProgram(usize);
+
 /// One program in the library list: name on top, summary below, full width.
 fn library_row(ui: &mut egui::Ui, s: &Saved, selected: bool) -> egui::Response {
     let w = ui.available_width();
-    let (rect, r) = ui.allocate_exact_size(Vec2::new(w, 42.0), egui::Sense::click());
+    let (rect, r) = ui.allocate_exact_size(Vec2::new(w, 42.0), egui::Sense::click_and_drag());
     let painter = ui.painter_at(rect);
     let bg = if selected {
         ACCENT.linear_multiply(0.30)
@@ -1614,7 +2038,7 @@ fn library_row(ui: &mut egui::Ui, s: &Saved, selected: bool) -> egui::Response {
 
 /// The program editor (name, settings, note) with the charger's own terms; only the
 /// settings that matter for the chosen type and mode are shown. Returns true when something changed.
-fn program_editor(ui: &mut egui::Ui, saved: &mut Saved) -> bool {
+fn program_editor(ui: &mut egui::Ui, saved: &mut Saved, safety: &SafetySettings) -> bool {
     use protocol::{has_peak, is_li, MODE_BREAKIN, MODE_CHARGE, MODE_DISCHARGE, MODE_STORAGE};
     let before = saved.clone();
     let mut commit = false;
@@ -1801,6 +2225,7 @@ fn program_editor(ui: &mut egui::Ui, saved: &mut Saved) -> bool {
     saved.program.clamp();
     ui.add_space(6.0);
     ui.label(RichText::new(saved.program.summary()).monospace().color(Color32::GRAY));
+    warning_lines(ui, &safety::check_program(&saved.program, None, safety));
     // Name and note are saved when the field is left; settings at once.
     commit || saved.program != before.program
 }
@@ -2062,7 +2487,17 @@ impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.handle_events(ctx);
 
+        // Dropped photos.
+        let dropped: Vec<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().filter_map(|f| f.path.clone()).collect());
+        if let Some(p) = dropped.into_iter().next() {
+            self.photo = Some(p);
+            self.reading = None;
+            self.photo_error = None;
+            self.tab = Tab::Programs;
+        }
+
         self.top_bar(ctx);
+        self.alarm_bar(ctx);
 
         if let Some((msg, until)) = self.toast.clone() {
             if ctx.input(|i| i.time) < until {
@@ -2092,6 +2527,7 @@ impl eframe::App for App {
             Tab::Programs => self.programs(ui),
             Tab::Charger => self.charger(ui),
         });
+        self.confirm_window(ctx);
 
         // --screenshot <file>: draw ~120 frames, save the picture, quit.
         if let Some(path) = self.shot_path.clone() {

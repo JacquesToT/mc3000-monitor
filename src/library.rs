@@ -1,6 +1,7 @@
 //! The person's own program library, stored as JSON in Application Support.
 
 use crate::protocol::{Program, MODE_CYCLE, MODE_STORAGE};
+use crate::safety::SafetySettings;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
@@ -29,18 +30,52 @@ fn file() -> PathBuf {
     data_dir().join("programs.json")
 }
 
+/// App settings, stored in `settings.json`. Missing fields take their default, so older files keep working.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AppSettings {
+    /// Search for the charger over Bluetooth on start-up.
+    pub auto_bluetooth: bool,
+    pub safety: SafetySettings,
+}
+
+impl Default for AppSettings {
+    fn default() -> Self {
+        AppSettings { auto_bluetooth: true, safety: SafetySettings::default() }
+    }
+}
+
+fn parse_settings(s: &str) -> AppSettings {
+    let mut st: AppSettings = serde_json::from_str(s).unwrap_or_default();
+    st.safety.clamp();
+    st
+}
+
+impl AppSettings {
+    /// A missing or unreadable file gives the defaults.
+    pub fn load() -> AppSettings {
+        std::fs::read_to_string(data_dir().join("settings.json"))
+            .map(|s| parse_settings(&s))
+            .unwrap_or_default()
+    }
+
+    pub fn save(&self) {
+        let _ = std::fs::create_dir_all(data_dir());
+        if let Ok(s) = serde_json::to_string_pretty(self) {
+            let _ = std::fs::write(data_dir().join("settings.json"), s);
+        }
+    }
+}
+
 /// Search for the charger over Bluetooth on start-up (on unless the person turned it off).
 pub fn auto_bluetooth() -> bool {
-    std::fs::read_to_string(data_dir().join("settings.json"))
-        .ok()
-        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
-        .and_then(|v| v["auto_bluetooth"].as_bool())
-        .unwrap_or(true)
+    AppSettings::load().auto_bluetooth
 }
 
 pub fn set_auto_bluetooth(on: bool) {
-    let _ = std::fs::create_dir_all(data_dir());
-    let _ = std::fs::write(data_dir().join("settings.json"), serde_json::json!({ "auto_bluetooth": on }).to_string());
+    let mut st = AppSettings::load();
+    st.auto_bluetooth = on;
+    st.save();
 }
 
 impl Library {
@@ -126,5 +161,37 @@ impl Library {
             .map(|i| format!("{base} ({i})"))
             .find(|n| !self.programs.iter().any(|p| &p.name == n))
             .unwrap()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn old_settings_file_keeps_default_safety() {
+        let s = parse_settings("{\"auto_bluetooth\":false}");
+        assert!(!s.auto_bluetooth);
+        assert_eq!(s.safety, SafetySettings::default());
+    }
+
+    #[test]
+    fn bad_settings_give_defaults() {
+        assert_eq!(parse_settings("not json"), AppSettings::default());
+        assert!(AppSettings::default().auto_bluetooth);
+    }
+
+    #[test]
+    fn safety_values_are_clamped_on_load() {
+        let s = parse_settings("{\"safety\":{\"alarm_temp_c\":5,\"max_c_rate\":9.0}}");
+        assert_eq!((s.safety.alarm_temp_c, s.safety.max_c_rate), (40, 3.0));
+    }
+
+    #[test]
+    fn settings_round_trip() {
+        let mut s = AppSettings::default();
+        s.auto_bluetooth = false;
+        s.safety.auto_stop = true;
+        assert_eq!(parse_settings(&serde_json::to_string(&s).unwrap()), s);
     }
 }

@@ -1,6 +1,6 @@
 [package]
 name = "mc3000-monitor"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 description = "Desktop monitor and program editor for the SkyRC MC3000 battery charger (USB and Bluetooth)"
 license = "MIT"
@@ -21,6 +21,8 @@ serde_json = "1"
 rfd = "0.15"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 ureq = { version = "2.12", features = ["json"] }
+base64 = "0.22"
+keyring = { version = "3", features = ["apple-native"] }
 btleplug = "0.11"
 futures = "0.3"
 uuid = "1"

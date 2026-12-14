@@ -1,11 +1,13 @@
 mod app;
 mod ble;
+mod claude;
 mod firmware;
 mod icon;
 mod library;
 #[cfg(target_os = "macos")]
 mod macapp;
 mod protocol;
+mod safety;
 mod usb;
 
 use eframe::egui;
