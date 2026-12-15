@@ -1,0 +1,209 @@
+{
+  "version": 1,
+  "cells": [
+    {
+      "slug": "panasonic-eneloop-bk-3mcde",
+      "brand": "Panasonic",
+      "model": "eneloop BK-3MCDE",
+      "size": "AA",
+      "batt_type": 6,
+      "capacity_mah": 2000,
+      "note": "Pre-charged NiMH, white label.",
+      "submitted_by": "testuser-a",
+      "photos": [
+        "photos/1.jpg",
+        "photos/2.jpg"
+      ],
+      "programs": [
+        {
+          "file": "testuser-a--charge-0-5c.json",
+          "by": "testuser-a",
+          "name": "Charge 0.5C",
+          "note": "Normal charge.",
+          "program": {
+            "batt_type": 6,
+            "capacity": 2000,
+            "mode": 0,
+            "charge_current": 1000,
+            "discharge_current": 500,
+            "discharge_end_v": 900,
+            "charge_end_v": 1650,
+            "charge_end_current": 100,
+            "discharge_end_current": 250,
+            "cycle_count": 1,
+            "rest_min": 10,
+            "d_rest_min": 10,
+            "cycle_mode": 0,
+            "peak_sense_mv": 5,
+            "trickle_ma": 0,
+            "restart_v": 1350,
+            "cut_temp_c": 45,
+            "cut_time_min": 600
+          }
+        },
+        {
+          "file": "testuser-b--capacity-test.json",
+          "by": "testuser-b",
+          "name": "Capacity test",
+          "note": "C>D cycle to measure real capacity.",
+          "program": {
+            "batt_type": 6,
+            "capacity": 2000,
+            "mode": 4,
+            "charge_current": 1000,
+            "discharge_current": 500,
+            "discharge_end_v": 900,
+            "charge_end_v": 1650,
+            "charge_end_current": 100,
+            "discharge_end_current": 250,
+            "cycle_count": 2,
+            "rest_min": 10,
+            "d_rest_min": 10,
+            "cycle_mode": 0,
+            "peak_sense_mv": 5,
+            "trickle_ma": 0,
+            "restart_v": 1350,
+            "cut_temp_c": 45,
+            "cut_time_min": 600
+          }
+        }
+      ]
+    },
+    {
+      "slug": "samsung-inr18650-25r",
+      "brand": "Samsung",
+      "model": "INR18650-25R",
+      "size": "18650",
+      "batt_type": 0,
+      "capacity_mah": 2500,
+      "note": "",
+      "submitted_by": "testuser-b",
+      "photos": [
+        "photos/1.jpg"
+      ],
+      "programs": [
+        {
+          "file": "testuser-b--charge-1a.json",
+          "by": "testuser-b",
+          "name": "Charge 1A",
+          "note": "",
+          "program": {
+            "batt_type": 0,
+            "capacity": 2500,
+            "mode": 0,
+            "charge_current": 1000,
+            "discharge_current": 500,
+            "discharge_end_v": 3000,
+            "charge_end_v": 4200,
+            "charge_end_current": 100,
+            "discharge_end_current": 250,
+            "cycle_count": 1,
+            "rest_min": 10,
+            "d_rest_min": 10,
+            "cycle_mode": 0,
+            "peak_sense_mv": 5,
+            "trickle_ma": 0,
+            "restart_v": 4150,
+            "cut_temp_c": 45,
+            "cut_time_min": 600
+          }
+        },
+        {
+          "file": "testuser-b--storage.json",
+          "by": "testuser-b",
+          "name": "Storage 3.80 V",
+          "note": "",
+          "program": {
+            "batt_type": 0,
+            "capacity": 2500,
+            "mode": 2,
+            "charge_current": 500,
+            "discharge_current": 500,
+            "discharge_end_v": 3000,
+            "charge_end_v": 3800,
+            "charge_end_current": 100,
+            "discharge_end_current": 250,
+            "cycle_count": 1,
+            "rest_min": 10,
+            "d_rest_min": 10,
+            "cycle_mode": 0,
+            "peak_sense_mv": 5,
+            "trickle_ma": 0,
+            "restart_v": 4150,
+            "cut_temp_c": 45,
+            "cut_time_min": 600
+          }
+        },
+        {
+          "file": "testuser-a--fast-3a.json",
+          "by": "testuser-a",
+          "name": "Fast 3A (hot)",
+          "note": "Too fast for this cell on purpose, to show the warning.",
+          "program": {
+            "batt_type": 0,
+            "capacity": 2500,
+            "mode": 0,
+            "charge_current": 3000,
+            "discharge_current": 500,
+            "discharge_end_v": 3000,
+            "charge_end_v": 4200,
+            "charge_end_current": 100,
+            "discharge_end_current": 250,
+            "cycle_count": 1,
+            "rest_min": 10,
+            "d_rest_min": 10,
+            "cycle_mode": 0,
+            "peak_sense_mv": 5,
+            "trickle_ma": 0,
+            "restart_v": 4150,
+            "cut_temp_c": 45,
+            "cut_time_min": 600
+          }
+        }
+      ]
+    },
+    {
+      "slug": "test-lifepo4-26650",
+      "brand": "Testbrand",
+      "model": "LFP26650 test cell",
+      "size": "26650",
+      "batt_type": 1,
+      "capacity_mah": 2500,
+      "note": "LiFePO4.",
+      "submitted_by": "testuser-a",
+      "photos": [
+        "photos/1.jpg",
+        "photos/2.jpg",
+        "photos/3.jpg"
+      ],
+      "programs": [
+        {
+          "file": "testuser-a--charge-0-5c.json",
+          "by": "testuser-a",
+          "name": "Charge 0.5C",
+          "note": "",
+          "program": {
+            "batt_type": 1,
+            "capacity": 2500,
+            "mode": 0,
+            "charge_current": 1250,
+            "discharge_current": 500,
+            "discharge_end_v": 2900,
+            "charge_end_v": 3600,
+            "charge_end_current": 100,
+            "discharge_end_current": 250,
+            "cycle_count": 1,
+            "rest_min": 10,
+            "d_rest_min": 10,
+            "cycle_mode": 0,
+            "peak_sense_mv": 5,
+            "trickle_ma": 0,
+            "restart_v": 3550,
+            "cut_temp_c": 45,
+            "cut_time_min": 600
+          }
+        }
+      ]
+    }
+  ]
+}

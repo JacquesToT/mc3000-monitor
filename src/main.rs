@@ -1,7 +1,9 @@
 mod app;
 mod ble;
+mod celldb;
 mod claude;
 mod firmware;
+mod github;
 mod icon;
 mod library;
 #[cfg(target_os = "macos")]
@@ -66,6 +68,12 @@ fn main() -> eframe::Result<()> {
         let mut pass = vec!["--bluetooth"];
         if args.iter().any(|a| a == "--programs") {
             pass.push("--programs");
+        }
+        if args.iter().any(|a| a == "--database") {
+            pass.push("--database");
+        }
+        if args.iter().any(|a| a == "--share") {
+            pass.push("--share");
         }
         if macapp::relaunch_as_app(&pass).is_ok() {
             return Ok(());
