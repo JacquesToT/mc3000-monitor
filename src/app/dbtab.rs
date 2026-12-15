@@ -1,7 +1,7 @@
 //! The Database tab: browse the open cell database and copy programs to the library.
 
 use super::{
-    chip, chip_spacing, go_button, link, program_rows, search_field, semibold, short_summary, truncated, value_rows, warning_lines, App, ACCENT, BG, C_TEMP, FIELD, HOVER, MUTED,
+    go_button, link, program_rows, search_and_filters, semibold, short_summary, truncated, value_rows, warning_lines, App, FilterEvent, ACCENT, BG, C_TEMP, FIELD, HOVER, MUTED,
     ON_ACCENT, SELECTED, SURFACE, TEXT, WARN,
 };
 use crate::celldb::{self, DbCell, DbProgram, Index, Msg};
@@ -241,36 +241,37 @@ impl App {
                     });
                 });
                 ui.add_space(6.0);
-                search_field(ui, &mut self.db.filter, "Search brand, model, size", "Clear the search");
                 let cells: &[DbCell] = self.db.index.as_ref().map_or(&[], |i| &i.cells);
                 let mut types: Vec<u8> = cells.iter().map(|c| c.batt_type).collect();
+                let mut sizes: Vec<String> = cells.iter().map(|c| c.size.clone()).collect();
+                // A filter that is on stays listed, so it can be turned off.
+                types.extend(self.db.type_sel);
+                sizes.extend(self.db.size_sel.clone());
                 types.sort_unstable();
                 types.dedup();
-                let mut sizes: Vec<String> = cells.iter().map(|c| c.size.clone()).collect();
                 sizes.sort_by_key(|s| celldb::SIZES.iter().position(|x| x == s).unwrap_or(usize::MAX));
                 sizes.dedup();
-                // One row of buttons: the sizes, then the battery types (each when there is a choice).
-                if sizes.len() > 1 || types.len() > 1 {
-                    ui.add_space(4.0);
-                    ui.horizontal_wrapped(|ui| {
-                        chip_spacing(ui);
-                        if sizes.len() > 1 {
-                            for s in sizes {
-                                let on = self.db.size_sel.as_deref() == Some(s.as_str());
-                                if chip(ui, &s, on) {
-                                    self.db.size_sel = if on { None } else { Some(s) };
-                                }
-                            }
-                        }
-                        if types.len() > 1 {
-                            for t in types {
-                                let on = self.db.type_sel == Some(t);
-                                if chip(ui, TYPE_NAMES[t.min(9) as usize], on) {
-                                    self.db.type_sel = if on { None } else { Some(t) };
-                                }
-                            }
-                        }
-                    });
+                let groups: Vec<(&str, Vec<(String, bool)>)> = vec![
+                    ("Size", sizes.iter().map(|s| (s.clone(), self.db.size_sel.as_deref() == Some(s.as_str()))).collect()),
+                    ("Type", types.iter().map(|&t| (TYPE_NAMES[t.min(9) as usize].to_string(), self.db.type_sel == Some(t))).collect()),
+                ];
+                let mut open = self.app_settings.community_filters_open;
+                match search_and_filters(ui, &mut self.db.filter, &["Search brand, model, size", "Search brand, model", "Search cells"], "Clear the search", &mut open, &groups) {
+                    Some(FilterEvent::Toggle(0, k)) => {
+                        self.db.size_sel = if groups[0].1[k].1 { None } else { Some(sizes[k].clone()) };
+                    }
+                    Some(FilterEvent::Toggle(_, k)) => {
+                        self.db.type_sel = if groups[1].1[k].1 { None } else { Some(types[k]) };
+                    }
+                    Some(FilterEvent::Clear) => {
+                        self.db.size_sel = None;
+                        self.db.type_sel = None;
+                    }
+                    Some(FilterEvent::OpenChanged) => {
+                        self.app_settings.community_filters_open = open;
+                        self.app_settings.save();
+                    }
+                    None => {}
                 }
                 ui.add_space(8.0);
 
@@ -593,7 +594,7 @@ impl App {
         egui::Window::new(title).id(egui::Id::new("db_add")).collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO).show(ctx, |ui| {
             ui.set_max_width(460.0);
             ui.label(RichText::new(format!("{} {} – {}", c.brand, c.model, p.name)).strong());
-            ui.label(RichText::new(p.program.summary()).monospace());
+            ui.label(RichText::new(p.program.summary()));
             ui.add_space(4.0);
             ui.add(
                 egui::Label::new(

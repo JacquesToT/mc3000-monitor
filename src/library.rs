@@ -102,11 +102,14 @@ pub struct AppSettings {
     /// Search for the charger over Bluetooth on start-up.
     pub auto_bluetooth: bool,
     pub safety: SafetySettings,
+    /// The filters under the search field are open (Programs tab, Community tab).
+    pub programs_filters_open: bool,
+    pub community_filters_open: bool,
 }
 
 impl Default for AppSettings {
     fn default() -> Self {
-        AppSettings { auto_bluetooth: true, safety: SafetySettings::default() }
+        AppSettings { auto_bluetooth: true, safety: SafetySettings::default(), programs_filters_open: false, community_filters_open: false }
     }
 }
 
@@ -404,6 +407,7 @@ mod tests {
         let s = parse_settings("{\"auto_bluetooth\":false}");
         assert!(!s.auto_bluetooth);
         assert_eq!(s.safety, SafetySettings::default());
+        assert!(!s.programs_filters_open && !s.community_filters_open, "filters start closed");
     }
 
     #[test]
@@ -423,6 +427,7 @@ mod tests {
         let mut s = AppSettings::default();
         s.auto_bluetooth = false;
         s.safety.auto_stop = true;
+        s.community_filters_open = true;
         assert_eq!(parse_settings(&serde_json::to_string(&s).unwrap()), s);
     }
 }

@@ -750,7 +750,7 @@ impl App {
                 ui.label(intro);
                 for (text, warnings, notes) in rows {
                     ui.add_space(4.0);
-                    ui.label(RichText::new(text).monospace());
+                    ui.label(RichText::new(text));
                     warning_lines(ui, warnings);
                     for n in notes {
                         ui.add(egui::Label::new(RichText::new(format!("⚠ {n}")).size(12.5).color(WARN)).wrap());
@@ -941,7 +941,7 @@ impl App {
                     ui.add_space(6.0);
                     egui::Grid::new("errors").num_columns(2).spacing([12.0, 6.0]).striped(true).show(ui, |ui| {
                         for (name, help) in protocol::ERRORS.iter().zip(protocol::ERROR_HELP.iter()) {
-                            ui.label(RichText::new(*name).monospace().color(C_TEMP));
+                            ui.label(RichText::new(*name).color(C_TEMP));
                             ui.add(egui::Label::new(RichText::new(*help).color(MUTED)).wrap());
                             ui.end_row();
                         }
@@ -955,7 +955,11 @@ impl App {
                         for (r, row) in VOLT_TABLE.iter().enumerate() {
                             for (k, cell) in row.iter().enumerate() {
                                 let t = RichText::new(*cell);
-                                ui.label(if r == 0 { t.strong() } else if k == 0 { t.color(MUTED) } else { t.monospace() });
+                                if r == 0 || k == 0 {
+                                    ui.label(if r == 0 { t.strong() } else { t.color(MUTED) });
+                                } else {
+                                    value(ui, cell, egui::FontId::proportional(14.0), TEXT, 0.0, false, egui::Sense::hover());
+                                }
                             }
                             ui.end_row();
                         }
@@ -1087,7 +1091,7 @@ impl App {
                 ("Newest firmware", format!("V{}  ({src})", latest.version)),
             ] {
                 ui.label(RichText::new(k).color(MUTED));
-                ui.label(RichText::new(v).monospace());
+                ui.label(RichText::new(v));
                 ui.end_row();
             }
         });
@@ -1340,17 +1344,15 @@ impl App {
 
     fn detail_numbers(&self, ui: &mut egui::Ui, i: usize, st: &Status, has_status: bool) {
         let slot = &self.slots[i];
-        let row = |ui: &mut egui::Ui, k: &str, v: String, c: Color32, help: &str| {
-            ui.label(RichText::new(k).color(MUTED)).on_hover_text(help);
-            ui.label(RichText::new(v).monospace().size(15.0).color(c));
-            ui.end_row();
-        };
+        // Name on the left, value against the right edge (tabular digits: live values stay put).
+        let row = |ui: &mut egui::Ui, k: &str, v: String, c: Color32, help: &str| value_row(ui, k, &v, 15.0, c, help);
         let dash = |s: String| if has_status { s } else { "—".to_string() };
         card(ui, |ui| {
             ui.label(RichText::new("Live").font(semibold(16.0)));
             ui.add_space(2.0);
-            ui.label(RichText::new(dash(format!("{:.3} V", st.mv as f32 / 1000.0))).monospace().size(34.0).color(C_VOLT));
-            egui::Grid::new("live").num_columns(2).spacing([16.0, 5.0]).min_col_width(150.0).show(ui, |ui| {
+            value(ui, &dash(format!("{:.3} V", st.mv as f32 / 1000.0)), semibold(34.0), C_VOLT, 0.0, false, egui::Sense::hover());
+            ui.scope(|ui| {
+                ui.spacing_mut().item_spacing.y = 5.0;
                 row(ui, "Current", dash(format!("{:.3} A", st.ma as f32 / 1000.0)), C_CUR, "The current the slot is charging or discharging with");
                 row(ui, "Power", dash(format!("{:.2} W", st.mv as f32 * st.ma as f32 / 1e6)), TEXT, "Voltage × current");
                 row(ui, "Capacity", dash(format!("{:.1} mAh", st.mah_tenths as f32 / 10.0)), C_CAP, "Charged or discharged in the present step, as the charger counts it");
@@ -1396,7 +1398,8 @@ impl App {
                 }
             }
             let dur = h.last().unwrap().t as u32;
-            egui::Grid::new("run").num_columns(2).spacing([16.0, 5.0]).min_col_width(150.0).show(ui, |ui| {
+            ui.scope(|ui| {
+                ui.spacing_mut().item_spacing.y = 5.0;
                 row(ui, "Running for", format!("{:02}:{:02}:{:02}", dur / 3600, dur % 3600 / 60, dur % 60), TEXT, "Since the first reading of this run");
                 row(ui, "Charged in", format!("{chg:.0} mAh"), C_CAP, "Sum of all charge steps");
                 row(ui, "Discharged out", format!("{dchg:.0} mAh"), C_CAP, "Sum of all discharge steps: the measured capacity");
@@ -1415,11 +1418,10 @@ impl App {
             ui.add_space(2.0);
             match &slot.program {
                 Some(p) => {
-                    egui::Grid::new("prog").num_columns(2).spacing([16.0, 4.0]).min_col_width(150.0).show(ui, |ui| {
+                    ui.scope(|ui| {
+                        ui.spacing_mut().item_spacing.y = 4.0;
                         for (k, v) in program_rows(p) {
-                            ui.label(RichText::new(k).color(MUTED));
-                            ui.label(RichText::new(v).monospace());
-                            ui.end_row();
+                            value_row(ui, k, &v, 14.0, TEXT, "");
                         }
                     });
                     if slot.unsent {
@@ -1561,34 +1563,36 @@ impl App {
                 });
                 ui.add(egui::Label::new(RichText::new(prog_line).color(MUTED).size(12.0)).truncate());
                 ui.add_space(4.0);
-                let v = |ui: &mut egui::Ui, on: &mut bool, c: Color32, txt: String, size: f32| {
-                    let t = RichText::new(txt).monospace().size(size).color(if *on { c } else { DASH_ADD });
-                    if ui.add(egui::Label::new(t).sense(egui::Sense::click())).on_hover_text("Click to show or hide this line").clicked() {
+                // Values with tabular digits in fixed columns: a changing digit moves nothing.
+                let col_w = ((inner.x - 14.0) / 2.0).floor();
+                let v = |ui: &mut egui::Ui, on: &mut bool, c: Color32, txt: String, font: egui::FontId, w: f32| {
+                    let r = value(ui, &txt, font, if *on { c } else { DASH_ADD }, w, false, egui::Sense::click());
+                    if r.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("Click to show or hide this line").clicked() {
                         *on = !*on;
                     }
                 };
-                v(ui, &mut slot.show[0], C_VOLT, format!("{:.3} V", st.mv as f32 / 1000.0), 26.0);
+                v(ui, &mut slot.show[0], C_VOLT, format!("{:.3} V", st.mv as f32 / 1000.0), semibold(26.0), 0.0);
                 let n = slot.history.len().max(1) as f64;
-                let small = |t: String| RichText::new(t).monospace().size(13.0).color(MUTED);
-                egui::Grid::new(("vals", i)).num_columns(2).spacing([14.0, 2.0]).min_col_width((inner.x - 14.0) / 2.0).show(ui, |ui| {
-                    v(ui, &mut slot.show[1], C_CUR, format!("{:.2} A", st.ma as f32 / 1000.0), 14.0);
-                    v(ui, &mut slot.show[2], C_CAP, format!("{:.1} mAh", st.mah_tenths as f32 / 10.0), 14.0);
+                let body = egui::FontId::proportional(14.0);
+                let small = |ui: &mut egui::Ui, t: String, tip: &str| {
+                    value(ui, &t, egui::FontId::proportional(13.0), MUTED, col_w, false, egui::Sense::hover()).on_hover_text(tip);
+                };
+                egui::Grid::new(("vals", i)).num_columns(2).spacing([14.0, 2.0]).min_col_width(col_w).show(ui, |ui| {
+                    v(ui, &mut slot.show[1], C_CUR, format!("{:.2} A", st.ma as f32 / 1000.0), body.clone(), col_w);
+                    v(ui, &mut slot.show[2], C_CAP, format!("{:.1} mAh", st.mah_tenths as f32 / 10.0), body.clone(), col_w);
                     ui.end_row();
-                    v(ui, &mut slot.show[3], C_TEMP, format!("{:.1} °C", st.temp_tenths as f32 / 10.0), 14.0);
-                    ui.label(
-                        RichText::new(format!("{:02}:{:02}:{:02}", st.seconds / 3600, st.seconds % 3600 / 60, st.seconds % 60))
-                            .monospace()
-                            .size(14.0),
-                    )
-                    .on_hover_text("Routine time: since the start of the present charge, discharge or rest");
+                    v(ui, &mut slot.show[3], C_TEMP, format!("{:.1} °C", st.temp_tenths as f32 / 10.0), body.clone(), col_w);
+                    let t = format!("{:02}:{:02}:{:02}", st.seconds / 3600, st.seconds % 3600 / 60, st.seconds % 60);
+                    value(ui, &t, body.clone(), TEXT, col_w, false, egui::Sense::hover())
+                        .on_hover_text("Routine time: since the start of the present charge, discharge or rest");
                     ui.end_row();
-                    ui.label(small(format!("{:.2} W", st.mv as f32 * st.ma as f32 / 1e6))).on_hover_text("Power: voltage × current");
-                    ui.label(small(format!("{:.2} Wh", slot.energy_wh))).on_hover_text("Energy moved since the start (measured by this app)");
+                    small(ui, format!("{:.2} W", st.mv as f32 * st.ma as f32 / 1e6), "Power: voltage × current");
+                    small(ui, format!("{:.2} Wh", slot.energy_wh), "Energy moved since the start (measured by this app)");
                     ui.end_row();
                     let ir = if st.ir_mohm > 0 { format!("{} mΩ", st.ir_mohm) } else { "— mΩ".into() };
-                    ui.label(small(ir)).on_hover_text("Internal resistance of the battery, measured by the charger at the start (Bluetooth)");
+                    small(ui, ir, "Internal resistance of the battery, measured by the charger at the start (Bluetooth)");
                     let avg = if slot.history.is_empty() { "avg —".to_string() } else { format!("avg {:.3} V", slot.v_sum / n) };
-                    ui.label(small(avg)).on_hover_text("Average voltage since the start");
+                    small(ui, avg, "Average voltage since the start");
                     ui.end_row();
                 });
                 ui.add_space(4.0);
@@ -1679,9 +1683,8 @@ impl App {
                     });
                 });
                 ui.add_space(6.0);
-                search_field(ui, &mut self.lib_filter, "Search", "Show all programs");
-                // One row of buttons: the battery types and the modes, each as far as the library
-                // has more than one. A button adds its word to the filter (or takes it out again).
+                // Filters: the battery types and the modes, each as far as the library has more
+                // than one. A pill adds its word to the search (or takes it out again).
                 let mut types: Vec<&'static str> = Vec::new();
                 let mut modes: Vec<&'static str> = Vec::new();
                 for s in &self.lib.programs {
@@ -1692,27 +1695,35 @@ impl App {
                         modes.push(s.program.mode_name());
                     }
                 }
-                let mut chips: Vec<&'static str> = Vec::new();
-                for row in [types, modes] {
-                    if row.len() > 1 {
-                        chips.extend(row);
-                    }
-                }
-                if !chips.is_empty() {
-                    ui.add_space(4.0);
-                    ui.horizontal_wrapped(|ui| {
-                        chip_spacing(ui);
-                        for t in chips {
-                            let on = self.lib_filter.split_whitespace().any(|w| w.eq_ignore_ascii_case(t));
-                            if chip(ui, t, on) {
-                                let mut words: Vec<&str> = self.lib_filter.split_whitespace().filter(|w| !w.eq_ignore_ascii_case(t)).collect();
-                                if !on {
-                                    words.push(t);
-                                }
-                                self.lib_filter = words.join(" ");
-                            }
+                let groups: Vec<(&str, Vec<(String, bool)>)> = [("Type", types), ("Mode", modes)]
+                    .into_iter()
+                    .map(|(label, row)| {
+                        let row = if row.len() > 1 { row } else { Vec::new() };
+                        let on = |t: &str| self.lib_filter.split_whitespace().any(|w| w.eq_ignore_ascii_case(t));
+                        (label, row.into_iter().map(|t| (t.to_string(), on(t))).collect())
+                    })
+                    .collect();
+                let mut open = self.app_settings.programs_filters_open;
+                let ev = search_and_filters(ui, &mut self.lib_filter, &["Search"], "Show all programs", &mut open, &groups);
+                let without = |filter: &str, gone: &dyn Fn(&str) -> bool| filter.split_whitespace().filter(|w| !gone(w)).collect::<Vec<&str>>().join(" ");
+                match ev {
+                    Some(FilterEvent::Toggle(g, k)) => {
+                        let (t, on) = &groups[g].1[k];
+                        let mut f = without(&self.lib_filter, &|w| w.eq_ignore_ascii_case(t));
+                        if !on {
+                            f = if f.is_empty() { t.clone() } else { format!("{f} {t}") };
                         }
-                    });
+                        self.lib_filter = f;
+                    }
+                    Some(FilterEvent::Clear) => {
+                        let all: Vec<&String> = groups.iter().flat_map(|(_, items)| items.iter().map(|(t, _)| t)).collect();
+                        self.lib_filter = without(&self.lib_filter, &|w| all.iter().any(|t| w.eq_ignore_ascii_case(t)));
+                    }
+                    Some(FilterEvent::OpenChanged) => {
+                        self.app_settings.programs_filters_open = open;
+                        self.app_settings.save();
+                    }
+                    None => {}
                 }
                 ui.add_space(8.0);
 
@@ -2154,7 +2165,7 @@ impl App {
         ui.set_max_width(340.0);
         let (title, line) = self.slot_program_text(i, true);
         ui.label(RichText::new(title).strong());
-        ui.label(RichText::new(line).monospace().size(12.0).color(MUTED));
+        ui.label(RichText::new(line).size(12.0).color(MUTED));
         if let Some(st) = self.slots[i].status.as_ref().filter(|_| self.can_send()) {
             if st.is_error() {
                 if let Some(h) = st.error_help() {
@@ -2166,7 +2177,7 @@ impl App {
                 if st.ir_mohm > 0 {
                     info += &format!("  {} mΩ", st.ir_mohm);
                 }
-                ui.label(RichText::new(info).monospace().size(12.5).color(C_VOLT));
+                ui.label(RichText::new(info).size(12.5).color(C_VOLT));
                 if busy {
                     let set = TYPE_NAMES[st.batt_type.min(protocol::MAX_TYPE) as usize];
                     ui.label(RichText::new(format!("{} – {set}", st.state_text())).size(12.5).color(MUTED));
@@ -2624,19 +2635,171 @@ fn dashed_rect(p: &egui::Painter, rect: egui::Rect, radius: f32, stroke: Stroke)
     p.extend(egui::Shape::dashed_line(&pts, stroke, 4.0, 3.0));
 }
 
-/// The search field of a list: no border, with a ✕ to clear it.
-fn search_field(ui: &mut egui::Ui, text: &mut String, hint: &str, clear_tip: &str) {
+/// What was done in `search_and_filters`.
+enum FilterEvent {
+    /// Pill `.1` of group `.0` was clicked (on or off).
+    Toggle(usize, usize),
+    /// "Clear": every filter off.
+    Clear,
+    /// The filters were opened or closed (to be saved).
+    OpenChanged,
+}
+
+/// The search field of a list (no border, a × to clear it) with a "Filters" button beside it.
+/// Open, the pills show in their groups (`groups`: a label and its pills, each with whether it
+/// is on); closed, only the pills that are on. The first of `hints` that fits is shown.
+fn search_and_filters(
+    ui: &mut egui::Ui,
+    text: &mut String,
+    hints: &[&str],
+    clear_tip: &str,
+    open: &mut bool,
+    groups: &[(&str, Vec<(String, bool)>)],
+) -> Option<FilterEvent> {
+    let mut ev = None;
+    // A group shows when there is a choice, or when a pill of it is on (to turn it off).
+    let visible: Vec<usize> = (0..groups.len()).filter(|&g| groups[g].1.len() > 1 || groups[g].1.iter().any(|(_, on)| *on)).collect();
+    let active = groups.iter().flat_map(|(_, items)| items).filter(|(_, on)| *on).count();
+    let button = !visible.is_empty();
     ui.horizontal(|ui| {
-        let clear_w = if text.is_empty() { 0.0 } else { 26.0 };
-        ui.add(
-            egui::TextEdit::singleline(text)
-                .hint_text(hint)
-                .margin(egui::Margin::symmetric(12, 8))
-                .desired_width(ui.available_width() - clear_w),
-        );
-        if !text.is_empty() && link(ui, "✕", MUTED).on_hover_text(clear_tip).clicked() {
+        let label = if active > 0 { format!("Filters · {active}") } else { "Filters".to_string() };
+        let g = ui.fonts(|f| f.layout_no_wrap(label, egui::FontId::proportional(13.0), CHIP_TEXT));
+        // Padding 12, the text, 6, a chevron of 8, padding 12.
+        let bw = g.size().x + 38.0;
+        let gap = ui.spacing().item_spacing.x;
+        // A link has no padding.
+        let x_w = ui.fonts(|f| f.glyph_width(&egui::TextStyle::Button.resolve(ui.style()), '×'));
+        let reserve = if button { bw + gap } else { 0.0 } + if text.is_empty() { 0.0 } else { x_w + gap };
+        let margin = egui::Margin::symmetric(12, 8);
+        // The width of a text field is without its margin.
+        let inner = ui.available_width() - reserve - margin.sum().x;
+        let body = egui::TextStyle::Body.resolve(ui.style());
+        let fits = |h: &str| ui.fonts(|f| f.layout_no_wrap(h.to_string(), body.clone(), MUTED).size().x) <= inner;
+        let hint = hints.iter().copied().find(|h| fits(h)).or(hints.last().copied()).unwrap_or_default();
+        let field = ui.add(egui::TextEdit::singleline(text).hint_text(hint).margin(margin).desired_width(inner));
+        if !text.is_empty() && link(ui, "×", MUTED).on_hover_text(clear_tip).clicked() {
             text.clear();
         }
+        if button {
+            // As high as the field (its rect is without the margin).
+            let (rect, r) = ui.allocate_exact_size(Vec2::new(bw, field.rect.height() + margin.sum().y), egui::Sense::click());
+            let fill = if r.hovered() { ui.visuals().widgets.hovered.weak_bg_fill } else { CHIP };
+            let p = ui.painter();
+            p.rect_filled(rect, 8.0, fill);
+            let text_y = rect.center().y - g.size().y / 2.0;
+            p.galley(Pos2::new(rect.left() + 12.0, text_y), g, CHIP_TEXT);
+            let c = Pos2::new(rect.right() - 16.0, rect.center().y);
+            let d = if *open { -2.0 } else { 2.0 }; // down when closed, up when open
+            p.add(egui::Shape::line(vec![c + Vec2::new(-4.0, -d), c + Vec2::new(0.0, d), c + Vec2::new(4.0, -d)], Stroke::new(1.5_f32, CHIP_TEXT)));
+            let tip = if *open { "Hide the filters" } else { "Show the filters" };
+            if r.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(tip).clicked() {
+                *open = !*open;
+                ev = Some(FilterEvent::OpenChanged);
+            }
+        }
+    });
+    if !button {
+        return ev;
+    }
+    let clear = |ui: &mut egui::Ui, ev: &mut Option<FilterEvent>| {
+        if link(ui, RichText::new("Clear").size(12.0), MUTED).on_hover_text("Turn all filters off").clicked() {
+            *ev = Some(FilterEvent::Clear);
+        }
+    };
+    if *open {
+        for (n, &g) in visible.iter().enumerate() {
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(groups[g].0).size(11.0).color(MUTED));
+                if n == 0 && active > 0 {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.spacing_mut().button_padding = Vec2::ZERO;
+                        clear(ui, &mut ev);
+                    });
+                }
+            });
+            ui.add_space(2.0);
+            ui.horizontal_wrapped(|ui| {
+                chip_spacing(ui);
+                for (k, (t, on)) in groups[g].1.iter().enumerate() {
+                    if chip(ui, t, *on) {
+                        ev = Some(FilterEvent::Toggle(g, k));
+                    }
+                }
+            });
+        }
+    } else if active > 0 {
+        ui.add_space(6.0);
+        ui.horizontal_wrapped(|ui| {
+            chip_spacing(ui);
+            for (g, (_, items)) in groups.iter().enumerate() {
+                for (k, (t, on)) in items.iter().enumerate() {
+                    if *on && chip(ui, t, true) {
+                        ev = Some(FilterEvent::Toggle(g, k));
+                    }
+                }
+            }
+            clear(ui, &mut ev);
+        });
+    }
+    ev
+}
+
+/// One line in which every digit is as wide as the widest: Inter's figures are proportional and
+/// a live value should not jitter. The galley and its width (with the room after a last digit).
+fn tabular(ui: &egui::Ui, text: &str, font: egui::FontId, color: Color32) -> (std::sync::Arc<egui::Galley>, f32) {
+    use egui::text::{LayoutJob, LayoutSection, TextFormat};
+    let (digit, widths) = ui.fonts(|f| {
+        let digit = ('0'..='9').map(|c| f.glyph_width(&font, c)).fold(0.0_f32, f32::max);
+        (digit, text.chars().map(|c| f.glyph_width(&font, c)).collect::<Vec<f32>>())
+    });
+    let format = TextFormat { font_id: font, color, ..Default::default() };
+    let mut job = LayoutJob { text: text.to_owned(), ..Default::default() };
+    // Each digit is a section of its own, centred in a digit-wide cell by the leading space of
+    // its own section and of the next.
+    let (mut start, mut carry) = (0, 0.0);
+    for ((i, c), w) in text.char_indices().zip(widths) {
+        if !c.is_ascii_digit() {
+            continue;
+        }
+        if start < i {
+            job.sections.push(LayoutSection { leading_space: carry, byte_range: start..i, format: format.clone() });
+            carry = 0.0;
+        }
+        let pad = (digit - w) / 2.0;
+        job.sections.push(LayoutSection { leading_space: carry + pad, byte_range: i..i + 1, format: format.clone() });
+        carry = pad;
+        start = i + 1;
+    }
+    if start < text.len() {
+        job.sections.push(LayoutSection { leading_space: carry, byte_range: start..text.len(), format });
+        carry = 0.0;
+    }
+    let g = ui.fonts(|f| f.layout_job(job));
+    let w = g.size().x + carry;
+    (g, w)
+}
+
+/// A value with tabular digits in a box at least `width` wide, against its right edge when
+/// `right`. A fixed box keeps what is around a live value still.
+fn value(ui: &mut egui::Ui, text: &str, font: egui::FontId, color: Color32, width: f32, right: bool, sense: egui::Sense) -> egui::Response {
+    let (g, w) = tabular(ui, text, font, color);
+    let (rect, r) = ui.allocate_exact_size(Vec2::new(width.max(w), g.size().y), sense);
+    let x = if right { rect.right() - w } else { rect.left() };
+    ui.painter().galley(Pos2::new(x, rect.top()), g, color);
+    r
+}
+
+/// A row of a card: the name on the left, the value (tabular digits) against the right edge.
+fn value_row(ui: &mut egui::Ui, name: &str, v: &str, size: f32, color: Color32, help: &str) {
+    ui.horizontal(|ui| {
+        let r = ui.label(RichText::new(name).color(MUTED));
+        if !help.is_empty() {
+            r.on_hover_text(help);
+        }
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            value(ui, v, egui::FontId::proportional(size), color, 0.0, true, egui::Sense::hover());
+        });
     });
 }
 
@@ -3274,6 +3437,11 @@ fn detail_phases(ui: &mut egui::Ui, h: &[Sample]) {
         let s = s.max(0.0) as u32;
         format!("{:02}:{:02}:{:02}", s / 3600, s % 3600 / 60, s % 60)
     };
+    // Fixed widths and tabular digits: the live last row does not move the columns.
+    let f = egui::FontId::proportional(14.0);
+    let fg = ui.visuals().text_color();
+    let tw = |t: &str| tabular(ui, t, f.clone(), fg).1;
+    let (w_time, w_volt, w_cap, w_temp) = (tw("00:00:00"), tw("0.000 → 0.000 V"), tw("00000 mAh"), tw("00.0 °C"));
     egui::ScrollArea::vertical().id_salt("phases").max_height(150.0).stick_to_bottom(true).show(ui, |ui| {
         egui::Grid::new("phases").num_columns(8).spacing([18.0, 4.0]).striped(true).show(ui, |ui| {
             for t in ["#", "Step", "Cycle", "Start", "Duration", "Voltage", "Capacity", "Max temp"] {
@@ -3287,12 +3455,13 @@ fn detail_phases(ui: &mut egui::Ui, h: &[Sample]) {
                 let name = if now && p.state != 4 { format!("{} (now)", phase_name(p.state)) } else { phase_name(p.state).to_string() };
                 ui.label(RichText::new(name).color(phase_color(p.state)).strong());
                 ui.label(if p.count > 0 { p.count.to_string() } else { "—".into() });
-                ui.label(RichText::new(hms(p.t0)).monospace());
-                ui.label(RichText::new(hms(p.t1 - p.t0 + 1.0)).monospace());
-                ui.label(RichText::new(format!("{:.3} → {:.3} V", p.v0 / 1000.0, p.v1 / 1000.0)).monospace().color(C_VOLT));
+                let hover = egui::Sense::hover();
+                value(ui, &hms(p.t0), f.clone(), fg, w_time, false, hover);
+                value(ui, &hms(p.t1 - p.t0 + 1.0), f.clone(), fg, w_time, false, hover);
+                value(ui, &format!("{:.3} → {:.3} V", p.v0 / 1000.0, p.v1 / 1000.0), f.clone(), C_VOLT, w_volt, false, hover);
                 let cap = if p.state == 1 || p.state == 2 { format!("{:.0} mAh", p.mah) } else { "—".into() };
-                ui.label(RichText::new(cap).monospace().color(C_CAP));
-                ui.label(RichText::new(format!("{:.1} °C", p.tmax)).monospace().color(C_TEMP));
+                value(ui, &cap, f.clone(), C_CAP, w_cap, false, hover);
+                value(ui, &format!("{:.1} °C", p.tmax), f.clone(), C_TEMP, w_temp, false, hover);
                 ui.end_row();
             }
         });
@@ -3377,13 +3546,10 @@ fn draw_plot(ui: &mut egui::Ui, hist: &[Sample], show: [bool; 4], size: Vec2, ba
                     2 => format!("{v:.0}"),
                     _ => format!("{v:.1}°"),
                 };
-                painter.text(
-                    Pos2::new(rect.left() + 4.0, y),
-                    egui::Align2::LEFT_CENTER,
-                    label,
-                    egui::FontId::monospace(10.0),
-                    col.linear_multiply(0.8),
-                );
+                // Right-aligned against the plot, tabular digits.
+                let c = col.linear_multiply(0.8);
+                let (g, gw) = tabular(ui, &label, egui::FontId::proportional(11.0), c);
+                painter.galley(Pos2::new(plot.left() - 6.0 - gw, y - g.size().y / 2.0), g, c);
             }
         }
     }
@@ -3392,7 +3558,7 @@ fn draw_plot(ui: &mut egui::Ui, hist: &[Sample], show: [bool; 4], size: Vec2, ba
         Pos2::new(plot.right(), rect.bottom() - 2.0),
         egui::Align2::RIGHT_BOTTOM,
         format!("{mins:.0} min"),
-        egui::FontId::monospace(10.0),
+        egui::FontId::proportional(11.0),
         MUTED,
     );
     resp

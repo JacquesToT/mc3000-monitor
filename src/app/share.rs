@@ -1074,7 +1074,7 @@ fn cell_fields_ui(ui: &mut egui::Ui, f: &mut Form) {
         ui.add(egui::DragValue::new(&mut f.capacity).range(0..=50000).speed(10).suffix(" mAh"));
         ui.end_row();
         ui.label("Battery type");
-        ui.label(RichText::new(type_name(f.batt_type)).monospace()).on_hover_text("Comes from the program and cannot be changed here");
+        ui.label(RichText::new(type_name(f.batt_type))).on_hover_text("Comes from the program and cannot be changed here");
         ui.end_row();
         ui.label("Note");
         ui.add(egui::TextEdit::singleline(&mut f.cell_note).char_limit(300).hint_text("optional").desired_width(300.0));
@@ -1222,7 +1222,7 @@ fn program_ui(ui: &mut egui::Ui, f: &mut Form, lib: &Library, safety_settings: &
     egui::Grid::new("share_rows").num_columns(2).spacing([16.0, 3.0]).show(ui, |ui| {
         for (label, value) in program_rows(&f.program) {
             ui.label(RichText::new(label).color(MUTED));
-            ui.label(RichText::new(value).monospace());
+            ui.label(RichText::new(value));
             ui.end_row();
         }
     });
