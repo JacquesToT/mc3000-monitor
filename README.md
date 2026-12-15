@@ -99,3 +99,5 @@ Reports are welcome. Run the app with *Connection log* on and attach the log to 
 ## License
 
 [MIT](LICENSE)
+
+The app includes the [Inter](https://rsms.me/inter/) typeface, licensed under the SIL Open Font License 1.1 (see [assets/fonts/Inter-LICENSE.txt](assets/fonts/Inter-LICENSE.txt)).

@@ -2,7 +2,7 @@
 //! submissions there. Every change is one pull request: the database's check merges it, or
 //! closes it with its reasons, which this window shows.
 
-use super::{card, danger_button, go_button, program_rows, warning_lines, App, ACCENT, C_TEMP, FIELD, MUTED, READY_FG, WARN};
+use super::{card, danger_button, go_button, program_rows, semibold, warning_lines, App, ACCENT, C_TEMP, FIELD, MUTED, READY_FG, WARN};
 use crate::celldb::{DbCell, SIZES};
 use crate::github::{self, Change, Content, Fail, PrState};
 use crate::library::{Library, Saved};
@@ -1003,7 +1003,7 @@ fn account_ui(ui: &mut egui::Ui, st: &ShareState, act: &mut Vec<Act>) {
         return;
     }
     card(ui, |ui| {
-        ui.label(RichText::new("Sign in with GitHub").strong());
+        ui.label(RichText::new("Sign in with GitHub").font(semibold(14.0)));
         ui.add(egui::Label::new(RichText::new(PERMISSION).small().color(MUTED)).wrap());
         ui.add_space(4.0);
         if st.checking {
@@ -1047,7 +1047,7 @@ fn account_ui(ui: &mut egui::Ui, st: &ShareState, act: &mut Vec<Act>) {
 
 fn heading(ui: &mut egui::Ui, t: &str) {
     ui.add_space(6.0);
-    ui.label(RichText::new(t).size(15.0).strong());
+    ui.label(RichText::new(t).font(semibold(16.0)));
 }
 
 fn type_name(t: u8) -> &'static str {

@@ -1,7 +1,7 @@
 //! The Database tab: browse the open cell database and copy programs to the library.
 
 use super::{
-    chip, chip_spacing, go_button, link, program_rows, search_field, short_summary, truncated, value_rows, warning_lines, App, ACCENT, BG, C_TEMP, FIELD, HOVER, MUTED,
+    chip, chip_spacing, go_button, link, program_rows, search_field, semibold, short_summary, truncated, value_rows, warning_lines, App, ACCENT, BG, C_TEMP, FIELD, HOVER, MUTED,
     ON_ACCENT, SELECTED, SURFACE, TEXT, WARN,
 };
 use crate::celldb::{self, DbCell, DbProgram, Index, Msg};
@@ -181,13 +181,21 @@ impl App {
 
     /// GitHub sign-in, in the top bar (drawn right to left): needed to share, and to edit or
     /// delete your own cells and programs.
-    pub(super) fn db_account_ui(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+    /// `show_name`: "Signed in as …" next to "Sign out" (else only in its tooltip).
+    pub(super) fn db_account_ui(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, show_name: bool) {
         match self.share.login.clone() {
             Some(l) => {
-                if !crate::github::token_from_env() && link(ui, RichText::new("Sign out").size(13.0), MUTED).clicked() {
-                    self.share_sign_out();
+                let name = format!("Signed in as {l}");
+                if !crate::github::token_from_env() {
+                    let r = link(ui, RichText::new("Sign out").size(13.0), MUTED);
+                    let r = if show_name { r } else { r.on_hover_text(&name) };
+                    if r.clicked() {
+                        self.share_sign_out();
+                    }
                 }
-                ui.label(RichText::new(format!("Signed in as {l}")).size(13.0).color(MUTED));
+                if show_name || crate::github::token_from_env() {
+                    ui.label(RichText::new(name).size(13.0).color(MUTED));
+                }
             }
             None => {
                 let r = link(ui, RichText::new("Sign in to GitHub…").size(13.0), ACCENT);
@@ -195,6 +203,18 @@ impl App {
                     self.share_sign_in_window(ctx);
                 }
             }
+        }
+    }
+
+    /// The width `db_account_ui` takes.
+    pub(super) fn db_account_width(&self, ui: &egui::Ui, show_name: bool) -> f32 {
+        let tw = |t: &str| ui.fonts(|f| f.layout_no_wrap(t.to_owned(), egui::FontId::proportional(13.0), MUTED).size().x);
+        let link_w = |t: &str| tw(t) + 2.0 * ui.spacing().button_padding.x;
+        match &self.share.login {
+            Some(l) if crate::github::token_from_env() => tw(&format!("Signed in as {l}")),
+            Some(l) if show_name => link_w("Sign out") + ui.spacing().item_spacing.x + tw(&format!("Signed in as {l}")),
+            Some(_) => link_w("Sign out"),
+            None => link_w("Sign in to GitHub…"),
         }
     }
 
@@ -208,11 +228,14 @@ impl App {
             .frame(egui::Frame::NONE.fill(BG).inner_margin(egui::Margin { left: 24, right: 16, top: 16, bottom: 16 }))
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("Community database").size(16.0).strong());
+                    ui.label(RichText::new("Community database").font(semibold(16.0)));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        // Only the sign in a narrow window (the link's padding may overlap the gap).
+                        let full = ui.fonts(|f| f.layout_no_wrap("⟲ Refresh".into(), egui::FontId::proportional(14.0), MUTED).size().x) + 4.0;
+                        let label = if ui.available_width() >= full { "⟲ Refresh" } else { "⟲" };
                         if self.db.loading {
                             ui.spinner();
-                        } else if link(ui, "⟲ Refresh", MUTED).on_hover_text("Fetch the list again").clicked() {
+                        } else if link(ui, label, MUTED).on_hover_text("Fetch the list again").clicked() {
                             self.db_refresh(ctx);
                         }
                     });
@@ -317,7 +340,7 @@ impl App {
                 ui.add(
                     egui::Label::new(
                         RichText::new("⚠ This community database is filled by users and nobody checks it. Always compare a program with the label on the cell before you charge.")
-                            .size(13.0)
+                            .size(12.0)
                             .color(WARN),
                     )
                     .wrap(),
@@ -385,7 +408,7 @@ impl App {
                     ui.add_space(16.0);
                     ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
                         ui.spacing_mut().item_spacing.y = 4.0;
-                        ui.add(egui::Label::new(RichText::new(format!("{} {}", c.brand, c.model)).size(22.0).strong()).wrap());
+                        ui.add(egui::Label::new(RichText::new(format!("{} {}", c.brand, c.model)).font(semibold(22.0))).wrap());
                         ui.label(
                             RichText::new(format!(
                                 "{} · {} · {} mAh · shared by {}",
@@ -470,7 +493,7 @@ impl App {
                                 ui.add_space(12.0);
                                 ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                                     ui.spacing_mut().item_spacing.x = 10.0;
-                                    ui.label(RichText::new(&p.name).size(16.0).strong());
+                                    ui.label(RichText::new(&p.name).font(semibold(16.0)));
                                     let sub = if open { format!("by {}", p.by) } else { format!("by {} · {}", p.by, short_summary(&p.program)) };
                                     ui.add(egui::Label::new(RichText::new(sub).color(MUTED)).truncate());
                                 });
@@ -491,7 +514,7 @@ impl App {
                             let add = if in_lib {
                                 egui::Button::new(RichText::new("In your library").color(MUTED)).fill(SELECTED)
                             } else {
-                                egui::Button::new(RichText::new("Add to my library").color(ON_ACCENT)).fill(ACCENT)
+                                egui::Button::new(RichText::new("Add to my library").font(semibold(14.0)).color(ON_ACCENT)).fill(ACCENT)
                             };
                             let r = ui
                                 .add_enabled(!in_lib, add)

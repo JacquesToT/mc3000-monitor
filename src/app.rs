@@ -48,6 +48,10 @@ const C_VOLT: Color32 = Color32::from_rgb(255, 210, 70);
 const C_CUR: Color32 = Color32::from_rgb(90, 200, 255);
 const C_CAP: Color32 = Color32::from_rgb(110, 220, 120);
 const C_TEMP: Color32 = Color32::from_rgb(255, 90, 90);
+
+// Font families (Inter): "medium" (500) and "semibold" (600) next to the regular proportional one.
+const MEDIUM: &str = "medium";
+const SEMIBOLD: &str = "semibold";
 const MAX_SAMPLES: usize = 864_000;
 
 /// A question the user has to answer before an action happens.
@@ -168,8 +172,18 @@ pub struct App {
 
 impl App {
     pub fn new(cc: &eframe::CreationContext<'_>, shot_path: Option<PathBuf>) -> Self {
+        cc.egui_ctx.set_fonts(fonts());
         let mut style = (*cc.egui_ctx.style()).clone();
         style.visuals = visuals();
+        use egui::{FontId, TextStyle};
+        style.text_styles = [
+            (TextStyle::Small, FontId::proportional(12.0)),
+            (TextStyle::Body, FontId::proportional(14.0)),
+            (TextStyle::Button, FontId::proportional(14.0)),
+            (TextStyle::Monospace, FontId::monospace(12.0)),
+            (TextStyle::Heading, semibold(16.0)),
+        ]
+        .into();
         style.spacing.item_spacing = Vec2::new(8.0, 6.0);
         style.spacing.button_padding = Vec2::new(10.0, 4.0);
         cc.egui_ctx.set_style(style);
@@ -621,7 +635,7 @@ impl App {
             (self.start_lines(), GO, ON_GO)
         };
         let fonts: Vec<egui::FontId> =
-            (0..lines.len()).map(|k| egui::FontId::proportional(if k == 0 { 15.0 } else { 13.0 })).collect();
+            (0..lines.len()).map(|k| if k == 0 { semibold(15.0) } else { egui::FontId::proportional(13.0) }).collect();
         let galleys: Vec<_> = lines
             .iter()
             .zip(&fonts)
@@ -787,7 +801,7 @@ impl App {
             .show(ctx, |ui| {
                 ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = 28.0;
-                    ui.label(RichText::new("MC3000 Monitor").size(15.0).strong());
+                    ui.label(RichText::new("MC3000 Monitor").font(semibold(15.0)));
                     for (t, name) in [(Tab::Monitor, "Monitor"), (Tab::Programs, "Programs"), (Tab::Database, "Community"), (Tab::Charger, "Charger")] {
                         if tab_button(ui, name, self.tab == t).clicked() {
                             if t == Tab::Monitor && self.tab == Tab::Monitor {
@@ -798,11 +812,6 @@ impl App {
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = 8.0;
-                        bt_changed = ui
-                            .checkbox(&mut self.bt_on, RichText::new("Bluetooth").size(12.0).color(MUTED))
-                            .on_hover_text("Look for the charger via Bluetooth when there is no USB cable (automatically at start-up while this is ticked). Over Bluetooth you can watch, send programs and start.")
-                            .changed();
-                        ui.add_space(4.0);
                         let (dot, txt) = if self.connected {
                             (ONLINE, "Connected via USB")
                         } else if self.ble.is_some() {
@@ -812,12 +821,44 @@ impl App {
                         } else {
                             (WRONG_FG, "No charger")
                         };
-                        let r = ui.label(RichText::new(txt).size(13.0).color(MUTED));
-                        if let Some(n) = &self.ble {
-                            r.on_hover_text(format!("Bluetooth: {n}"));
+                        // In a narrow window the name of the GitHub account goes first, then the
+                        // status text (the dot keeps it as a tooltip).
+                        let room = ui.available_width();
+                        let tw = |t: &str, size: f32| ui.fonts(|f| f.layout_no_wrap(t.to_owned(), egui::FontId::proportional(size), TEXT).size().x);
+                        let sp = ui.spacing();
+                        let mut need = sp.icon_width + sp.icon_spacing + tw("Bluetooth", 12.0) + 8.0 + 4.0 + 8.0 + 8.0;
+                        if self.running {
+                            need += 12.0 + tw("■ Stop all", 14.0) + 2.0 * sp.button_padding.x + 8.0 + tw("Running", 13.0) + 8.0;
                         }
-                        let (r, _) = ui.allocate_exact_size(Vec2::splat(8.0), egui::Sense::hover());
+                        let status_w = tw(txt, 13.0) + 8.0;
+                        let mut show_name = self.tab == Tab::Database;
+                        if self.tab == Tab::Database {
+                            need += 16.0 + self.db_account_width(ui, false);
+                            show_name = need + status_w + self.db_account_width(ui, true) - self.db_account_width(ui, false) <= room;
+                            if show_name {
+                                need += self.db_account_width(ui, true) - self.db_account_width(ui, false);
+                            }
+                        }
+                        let show_status = need + status_w <= room;
+                        bt_changed = ui
+                            .checkbox(&mut self.bt_on, RichText::new("Bluetooth").size(12.0).color(MUTED))
+                            .on_hover_text("Look for the charger via Bluetooth when there is no USB cable (automatically at start-up while this is ticked). Over Bluetooth you can watch, send programs and start.")
+                            .changed();
+                        ui.add_space(4.0);
+                        if show_status {
+                            let r = ui.label(RichText::new(txt).size(13.0).color(MUTED));
+                            if let Some(n) = &self.ble {
+                                r.on_hover_text(format!("Bluetooth: {n}"));
+                            }
+                        }
+                        let (r, resp) = ui.allocate_exact_size(Vec2::splat(8.0), egui::Sense::hover());
                         ui.painter().circle_filled(r.center(), 4.0, dot);
+                        if !show_status {
+                            resp.on_hover_text(match &self.ble {
+                                Some(n) => format!("{txt} ({n})"),
+                                None => txt.to_string(),
+                            });
+                        }
                         if self.running {
                             ui.add_space(12.0);
                             if link(ui, "■ Stop all", WRONG_FG).on_hover_text("Stop every slot").clicked() {
@@ -827,7 +868,7 @@ impl App {
                         }
                         if self.tab == Tab::Database {
                             ui.add_space(16.0);
-                            self.db_account_ui(ui, ctx);
+                            self.db_account_ui(ui, ctx, show_name);
                         }
                     });
                 });
@@ -874,7 +915,7 @@ impl App {
                 card(ui, |ui| self.firmware_card(ui, &ctx));
                 ui.add_space(8.0);
                 card(ui, |ui| {
-                    ui.label(RichText::new("Maintenance").size(17.0).strong());
+                    ui.label(RichText::new("Maintenance").font(semibold(16.0)));
                     ui.add_space(6.0);
                     ui.label(
                         RichText::new("Factory reset puts every setting and slot program back to the factory values. Calibration reset removes your own voltage/current calibration.")
@@ -896,7 +937,7 @@ impl App {
                 card(ui, |ui| self.safety_card(ui));
                 ui.add_space(8.0);
                 card(ui, |ui| {
-                    ui.label(RichText::new("Error messages").size(17.0).strong());
+                    ui.label(RichText::new("Error messages").font(semibold(16.0)));
                     ui.add_space(6.0);
                     egui::Grid::new("errors").num_columns(2).spacing([12.0, 6.0]).striped(true).show(ui, |ui| {
                         for (name, help) in protocol::ERRORS.iter().zip(protocol::ERROR_HELP.iter()) {
@@ -908,7 +949,7 @@ impl App {
                 });
                 ui.add_space(8.0);
                 card(ui, |ui| {
-                    ui.label(RichText::new("Battery voltages (V)").size(17.0).strong());
+                    ui.label(RichText::new("Battery voltages (V)").font(semibold(16.0)));
                     ui.add_space(6.0);
                     egui::Grid::new("volts").striped(true).spacing([14.0, 4.0]).show(ui, |ui| {
                         for (r, row) in VOLT_TABLE.iter().enumerate() {
@@ -922,7 +963,7 @@ impl App {
                 });
                 ui.add_space(8.0);
                 card(ui, |ui| {
-                    ui.label(RichText::new("Only on the charger itself").size(17.0).strong());
+                    ui.label(RichText::new("Only on the charger itself").font(semibold(16.0)));
                     ui.add_space(4.0);
                     ui.label(
                         RichText::new("The charger does not share these settings over USB or Bluetooth; set them in its SETUP menu:")
@@ -968,7 +1009,7 @@ impl App {
     }
 
     fn safety_card(&mut self, ui: &mut egui::Ui) {
-        ui.label(RichText::new("Safety").size(17.0).strong());
+        ui.label(RichText::new("Safety").font(semibold(16.0)));
         ui.add_space(6.0);
         let s = &mut self.app_settings.safety;
         let mut changed = false;
@@ -1014,7 +1055,7 @@ impl App {
     fn firmware_card(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         use crate::firmware::{hundredths, open_url, MIN_FOR_SETTINGS};
         ui.horizontal(|ui| {
-            ui.label(RichText::new("Device & firmware").size(17.0).strong());
+            ui.label(RichText::new("Device & firmware").font(semibold(16.0)));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let busy = self.fw_rx.is_some();
                 let txt = if busy { "Checking…" } else { "⟲ Check firmware" };
@@ -1078,14 +1119,15 @@ impl App {
             }
         }
         ui.add_space(4.0);
-        ui.horizontal(|ui| {
-            if ui.button("Download updater (macOS)").on_hover_text(latest.mac_url.as_str()).clicked() {
+        ui.horizontal_wrapped(|ui| {
+            let button = |t: &str| egui::Button::new(t).wrap_mode(egui::TextWrapMode::Extend);
+            if ui.add(button("Download updater (macOS)")).on_hover_text(latest.mac_url.as_str()).clicked() {
                 open_url(&latest.mac_url);
             }
-            if ui.button("Windows version").on_hover_text(latest.win_url.as_str()).clicked() {
+            if ui.add(button("Windows version")).on_hover_text(latest.win_url.as_str()).clicked() {
                 open_url(&latest.win_url);
             }
-            if ui.button("SkyRC page").on_hover_text(crate::firmware::PAGE).clicked() {
+            if ui.add(button("SkyRC page")).on_hover_text(crate::firmware::PAGE).clicked() {
                 open_url(crate::firmware::PAGE);
             }
         });
@@ -1093,7 +1135,7 @@ impl App {
 
     fn settings_card(&mut self, ui: &mut egui::Ui, ble: bool) {
         ui.horizontal(|ui| {
-            ui.label(RichText::new("Charger settings").size(17.0).strong());
+            ui.label(RichText::new("Charger settings").font(semibold(16.0)));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let changed = self.settings.as_ref().map_or(false, |s| *s != self.settings_edit);
                 if ui.add_enabled(ble && changed, egui::Button::new("Save to charger")).clicked() {
@@ -1207,7 +1249,7 @@ impl App {
                 }
             }
             ui.add_space(12.0);
-            ui.label(RichText::new(format!("Slot {}", i + 1)).size(22.0).strong());
+            ui.label(RichText::new(format!("Slot {}", i + 1)).font(semibold(22.0)));
             let state = if has_status { st.state_text() } else { "—".into() };
             let col = if st.is_error() { C_TEMP } else if st.state == 4 { C_CAP } else { MUTED };
             let r = ui.label(RichText::new(state).size(17.0).color(col).strong());
@@ -1247,7 +1289,7 @@ impl App {
                 let w = ui.available_width();
                 card(ui, |ui| {
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new("Process").size(17.0).strong());
+                        ui.label(RichText::new("Process").font(semibold(16.0)));
                         ui.label(RichText::new("each charge, discharge and rest in this run").color(MUTED));
                     });
                     ui.add_space(4.0);
@@ -1260,10 +1302,10 @@ impl App {
                 let small = (h - big - 12.0).max(90.0);
                 card(ui, |ui| {
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new("Voltage and current").strong());
+                        ui.label(RichText::new("Voltage and current").font(semibold(14.0)));
                         ui.checkbox(&mut slot.show[0], RichText::new("Voltage").color(C_VOLT));
                         ui.checkbox(&mut slot.show[1], RichText::new("Current").color(C_CUR));
-                        ui.label(RichText::new("   background: green = charge, blue = discharge, grey = rest").small().color(MUTED));
+                        ui.add(egui::Label::new(RichText::new("   background: green = charge, blue = discharge, grey = rest").small().color(MUTED)).truncate());
                     });
                     draw_plot(ui, &slot.history, [slot.show[0], slot.show[1], false, false], Vec2::new(w - 24.0, big - 40.0), true);
                 });
@@ -1305,7 +1347,7 @@ impl App {
         };
         let dash = |s: String| if has_status { s } else { "—".to_string() };
         card(ui, |ui| {
-            ui.label(RichText::new("Live").size(17.0).strong());
+            ui.label(RichText::new("Live").font(semibold(16.0)));
             ui.add_space(2.0);
             ui.label(RichText::new(dash(format!("{:.3} V", st.mv as f32 / 1000.0))).monospace().size(34.0).color(C_VOLT));
             egui::Grid::new("live").num_columns(2).spacing([16.0, 5.0]).min_col_width(150.0).show(ui, |ui| {
@@ -1330,7 +1372,7 @@ impl App {
 
         let h = &slot.history;
         card(ui, |ui| {
-            ui.label(RichText::new("This run").size(17.0).strong());
+            ui.label(RichText::new("This run").font(semibold(16.0)));
             ui.add_space(2.0);
             if h.is_empty() {
                 ui.label(RichText::new("No readings yet. They are collected while the slot is busy.").color(MUTED));
@@ -1369,7 +1411,7 @@ impl App {
         ui.add_space(6.0);
 
         card(ui, |ui| {
-            ui.label(RichText::new("Program in this slot").size(17.0).strong());
+            ui.label(RichText::new("Program in this slot").font(semibold(16.0)));
             ui.add_space(2.0);
             match &slot.program {
                 Some(p) => {
@@ -1393,7 +1435,7 @@ impl App {
             if let Some((guess, _)) = protocol::guess_cell(st.mv) {
                 ui.add_space(6.0);
                 card(ui, |ui| {
-                    ui.label(RichText::new("Cell").size(17.0).strong());
+                    ui.label(RichText::new("Cell").font(semibold(16.0)));
                     ui.label(format!("Looks like: {guess}"));
                     ui.label(RichText::new("A guess from the resting voltage; the MC3000 cannot measure the chemistry.").small().color(MUTED));
                 });
@@ -1477,7 +1519,8 @@ impl App {
                 ui.set_max_size(inner);
                 let st = slot.status.clone().unwrap_or_default();
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new(format!("Slot {}", i + 1)).size(17.0).strong());
+                    ui.set_min_height(20.0); // the title's height: everything centred on it
+                    let title = format!("Slot {}", i + 1);
                     let state = if slot.status.is_some() { st.state_text() } else { "—".into() };
                     let col = if st.is_error() {
                         C_TEMP
@@ -1486,20 +1529,28 @@ impl App {
                     } else {
                         MUTED
                     };
-                    let r = ui.label(RichText::new(state).color(col).strong());
-                    if let Some(help) = st.error_help() {
-                        r.on_hover_text(help);
-                    }
-                    if st.count > 0 && slot.program.as_ref().map_or(false, |p| p.mode == MODE_CYCLE) {
-                        ui.label(format!("cycle {}", st.count));
-                    }
+                    // Right first, so a narrow slot shortens the state instead of overlapping;
+                    // the "cell" pill goes first (the tint shows it too).
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui.small_button("Details ›").on_hover_text("All details of this slot").clicked() {
                             open_detail = true;
                         }
-                        if has_cell {
+                        let tw = |t: &str, font: egui::FontId| ui.fonts(|f| f.layout_no_wrap(t.to_owned(), font, TEXT).size().x);
+                        let left = tw(&title, semibold(16.0)) + tw(&state, egui::FontId::proportional(14.0)) + 2.0 * ui.spacing().item_spacing.x;
+                        let pill_w = tw("cell", egui::FontId::proportional(12.0)) + 20.0;
+                        if has_cell && ui.available_width() >= left + pill_w {
                             pill(ui, "cell", CHIP_ON, CHIP_ON_TEXT);
                         }
+                        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                            ui.label(RichText::new(title).font(semibold(16.0)));
+                            let r = ui.add(egui::Label::new(RichText::new(state).color(col).strong()).truncate());
+                            if let Some(help) = st.error_help() {
+                                r.on_hover_text(help);
+                            }
+                            if st.count > 0 && slot.program.as_ref().map_or(false, |p| p.mode == MODE_CYCLE) {
+                                ui.add(egui::Label::new(format!("cycle {}", st.count)).truncate());
+                            }
+                        });
                     });
                 });
                 ui.horizontal(|ui| {
@@ -1544,13 +1595,14 @@ impl App {
                 // The slot button of the charger: start or stop this slot only.
                 ui.horizontal(|ui| {
                     let w = ((ui.available_width() - ui.spacing().item_spacing.x) / 2.0).floor();
+                    ui.spacing_mut().button_padding.x = 6.0;
                     let tip = if ble { "" } else if usb { "Over USB the charger starts and stops all slots together; per slot needs Bluetooth" } else { "Not connected" };
-                    let start = ui.add_enabled(ble && has_cell && !busy, egui::Button::new("▶ Start slot").min_size(Vec2::new(w, 24.0)));
+                    let start = ui.add_enabled(ble && has_cell && !busy, egui::Button::new(RichText::new("▶ Start slot").size(13.0)).min_size(Vec2::new(w, 24.0)));
                     let start = if tip.is_empty() { start } else { start.on_disabled_hover_text(tip) };
                     if start.clicked() {
                         action = Some(true);
                     }
-                    let stop = ui.add_enabled(ble && busy, egui::Button::new("■ Stop slot").min_size(Vec2::new(w, 24.0)));
+                    let stop = ui.add_enabled(ble && busy, egui::Button::new(RichText::new("■ Stop slot").size(13.0)).min_size(Vec2::new(w, 24.0)));
                     let stop = if tip.is_empty() { stop } else { stop.on_disabled_hover_text(tip) };
                     if stop.clicked() {
                         action = Some(false);
@@ -1616,7 +1668,7 @@ impl App {
             .frame(egui::Frame::NONE.fill(BG).inner_margin(egui::Margin { left: 24, right: 16, top: 16, bottom: 16 }))
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("Programs").size(16.0).strong());
+                    ui.label(RichText::new("Programs").font(semibold(16.0)));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if link(ui, "+ New", ACCENT).on_hover_text("Make a new program").clicked() {
                             let name = self.lib.unique_name("New program");
@@ -1839,7 +1891,7 @@ impl App {
     }
 
     fn photo_panel(&mut self, ui: &mut egui::Ui) {
-        ui.label(RichText::new("📷 Recognise a cell with Claude").strong());
+        ui.label(RichText::new("📷 Recognise a cell with Claude").font(semibold(14.0)));
         if !self.key_saved {
             ui.label(RichText::new("Enter your Anthropic API key once:").small());
             ui.add(egui::TextEdit::singleline(&mut self.api_key).password(true).hint_text("sk-ant-…").desired_width(f32::INFINITY));
@@ -1956,7 +2008,7 @@ impl App {
             .show_separator_line(false)
             .frame(egui::Frame::NONE.inner_margin(egui::Margin { top: 12, bottom: 2, ..Default::default() }))
             .show_inside(ui, |ui| {
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing.x = 20.0;
                     let unchecked = self.lib.programs[i].unchecked();
                     let share = ui
@@ -2164,7 +2216,7 @@ impl App {
             .frame(egui::Frame::NONE.fill(SIDE).inner_margin(egui::Margin { left: 24, right: 24, top: 16, bottom: 24 }))
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("Charger slots").size(16.0).strong());
+                    ui.label(RichText::new("Charger slots").font(semibold(16.0)));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         // The charger only sends its programs back over USB.
                         if self.connected && link(ui, "⟲ Read all", MUTED).on_hover_text("Read the programs of all slots back from the charger").clicked() {
@@ -2395,6 +2447,34 @@ fn warning_lines(ui: &mut egui::Ui, warnings: &[Warning]) {
     }
 }
 
+/// Inter (regular, medium, semibold) first; egui's own fonts behind it for the signs and emoji
+/// Inter lacks. Monospace stays egui's.
+fn fonts() -> egui::FontDefinitions {
+    use egui::{FontData, FontFamily};
+    use std::sync::Arc;
+    let mut f = egui::FontDefinitions::default();
+    let fallback = f.families.get(&FontFamily::Proportional).cloned().unwrap_or_default();
+    for (name, bytes, family) in [
+        ("Inter-Regular", &include_bytes!("../assets/fonts/Inter-Regular.ttf")[..], FontFamily::Proportional),
+        ("Inter-Medium", &include_bytes!("../assets/fonts/Inter-Medium.ttf")[..], FontFamily::Name(MEDIUM.into())),
+        ("Inter-SemiBold", &include_bytes!("../assets/fonts/Inter-SemiBold.ttf")[..], FontFamily::Name(SEMIBOLD.into())),
+    ] {
+        f.font_data.insert(name.to_owned(), Arc::new(FontData::from_static(bytes)));
+        let mut list = vec![name.to_owned()];
+        list.extend(fallback.iter().cloned());
+        f.families.insert(family, list);
+    }
+    f
+}
+
+fn medium(size: f32) -> egui::FontId {
+    egui::FontId::new(size, egui::FontFamily::Name(MEDIUM.into()))
+}
+
+fn semibold(size: f32) -> egui::FontId {
+    egui::FontId::new(size, egui::FontFamily::Name(SEMIBOLD.into()))
+}
+
 /// The look of the whole app: the palette above, no borders, rounded corners.
 fn visuals() -> egui::Visuals {
     let mut v = egui::Visuals::dark();
@@ -2452,7 +2532,8 @@ fn card<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
 
 /// A tab in the top bar: plain text, the chosen one with a blue line under it.
 fn tab_button(ui: &mut egui::Ui, name: &str, selected: bool) -> egui::Response {
-    let g = ui.fonts(|f| f.layout_no_wrap(name.to_string(), egui::FontId::proportional(14.0), Color32::PLACEHOLDER));
+    let font = if selected { medium(14.0) } else { egui::FontId::proportional(14.0) };
+    let g = ui.fonts(|f| f.layout_no_wrap(name.to_string(), font, Color32::PLACEHOLDER));
     let (rect, r) = ui.allocate_exact_size(Vec2::new(g.size().x, ui.available_height()), egui::Sense::click());
     let color = if selected || r.hovered() { TEXT } else { MUTED };
     ui.painter().galley(Pos2::new(rect.left(), rect.center().y - g.size().y / 2.0), g, color);
@@ -2464,7 +2545,7 @@ fn tab_button(ui: &mut egui::Ui, name: &str, selected: bool) -> egui::Response {
 
 /// A button that is only text (underlined while the pointer is on it).
 fn link(ui: &mut egui::Ui, text: impl Into<RichText>, color: Color32) -> egui::Response {
-    let r = ui.add(egui::Button::new(text.into().color(color)).frame(false));
+    let r = ui.add(egui::Button::new(text.into().color(color)).frame(false).wrap_mode(egui::TextWrapMode::Extend));
     if r.hovered() && r.enabled() {
         let y = r.rect.bottom() - 3.0;
         ui.painter().hline(r.rect.x_range().shrink(ui.spacing().button_padding.x), y, Stroke::new(1.0_f32, color));
@@ -2647,7 +2728,8 @@ fn library_row(ui: &mut egui::Ui, s: &Saved, selected: bool) -> egui::Response {
     let line = truncated(ui, &short_summary(&s.program), egui::FontId::proportional(12.0), MUTED, room);
     painter.galley(Pos2::new(x, rect.top() + 29.0), line, MUTED);
     if unchecked {
-        painter.text(Pos2::new(x, rect.top() + 46.0), egui::Align2::LEFT_TOP, "⚠ from community database – unchecked", egui::FontId::proportional(11.5), WARN);
+        let warn = truncated(ui, "⚠ from community database – unchecked", egui::FontId::proportional(11.5), WARN, w - 16.0);
+        painter.galley(Pos2::new(x, rect.top() + 46.0), warn, WARN);
     }
     r
 }
@@ -2912,7 +2994,7 @@ fn program_editor(ui: &mut egui::Ui, saved: &mut Saved, safety: &SafetySettings,
     let name = ui
         .add(
             egui::TextEdit::singleline(&mut saved.name)
-                .font(egui::FontId::proportional(22.0))
+                .font(semibold(22.0))
                 .frame(false)
                 .margin(egui::Margin::ZERO)
                 .desired_width(f32::INFINITY),
@@ -2926,6 +3008,7 @@ fn program_editor(ui: &mut egui::Ui, saved: &mut Saved, safety: &SafetySettings,
 
     let p = &mut saved.program;
     let ty = p.batt_type.min(protocol::MAX_TYPE);
+    let mut hint_below = None;
     ui.horizontal_top(|ui| {
         let mut t = p.batt_type;
         egui::ComboBox::from_id_salt("btype")
@@ -2958,18 +3041,28 @@ fn program_editor(ui: &mut egui::Ui, saved: &mut Saved, safety: &SafetySettings,
             p.set_mode(nm);
         }
         ui.add_space(4.0);
-        ui.vertical(|ui| {
-            ui.add_space(3.0);
-            ui.label(RichText::new("click a value to change it").color(MUTED));
-        });
+        // The hint next to the menus when it fits, else under them.
+        let hint = RichText::new("click a value to change it").color(MUTED);
+        let hint_w = ui.fonts(|f| f.layout_no_wrap(hint.text().to_owned(), egui::FontId::proportional(14.0), MUTED).size().x);
+        if ui.available_width() >= hint_w {
+            ui.vertical(|ui| {
+                ui.add_space(3.0);
+                ui.label(hint);
+            });
+        } else {
+            hint_below = Some(hint);
+        }
     });
+    if let Some(hint) = hint_below {
+        ui.label(hint);
+    }
 
     if let Some(o) = saved.origin.as_mut() {
         ui.add_space(8.0);
         if o.checked {
             ui.label(RichText::new(format!("from community database (cell {}, shared by {}) – checked", o.cell, o.by)).size(12.0).color(MUTED));
         } else {
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.label(RichText::new("⚠ from community database – unchecked").color(WARN));
                 if link(ui, "Mark as checked", ACCENT).clicked() {
                     o.checked = true;
