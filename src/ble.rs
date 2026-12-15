@@ -107,8 +107,13 @@ pub fn connect(rt: &Runtime, scan: Duration) -> Result<Ble, String> {
 
 impl Ble {
     pub fn write(&self, rt: &Runtime, data: &[u8]) -> Result<(), String> {
-        rt.block_on(self.peripheral.write(&self.ch, data, WriteType::WithoutResponse))
-            .map_err(|e| e.to_string())
+        // When the charger is switched off, macOS may never answer the write: don't wait for ever.
+        rt.block_on(async {
+            match tokio::time::timeout(Duration::from_secs(2), self.peripheral.write(&self.ch, data, WriteType::WithoutResponse)).await {
+                Ok(r) => r.map_err(|e| e.to_string()),
+                Err(_) => Err("no answer (timed out)".to_string()),
+            }
+        })
     }
 
     pub fn alive(&self) -> bool {
@@ -116,7 +121,7 @@ impl Ble {
     }
 
     pub fn disconnect(self, rt: &Runtime) {
-        let _ = rt.block_on(self.peripheral.disconnect());
+        let _ = rt.block_on(async { tokio::time::timeout(Duration::from_secs(2), self.peripheral.disconnect()).await });
     }
 }
 

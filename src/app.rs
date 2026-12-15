@@ -52,8 +52,6 @@ struct Slot {
     status: Option<Status>,
     history: Vec<Sample>,
     show: [bool; 4],
-    copy_to: usize,
-    target: bool,
     /// Energy moved since the start (Wh) and the voltage sum for the average, from the samples.
     energy_wh: f64,
     v_sum: f64,
@@ -68,8 +66,6 @@ impl Default for Slot {
             status: None,
             history: Vec::new(),
             show: [true, true, false, false],
-            copy_to: 0,
-            target: false,
             energy_wh: 0.0,
             v_sum: 0.0,
         }
@@ -92,6 +88,8 @@ pub struct App {
     slots: [Slot; 4],
     lib: Library,
     selected: Option<usize>,
+    /// Words the library list is filtered on (name, battery type, mode, note).
+    lib_filter: String,
     log: Vec<String>,
     toast: Option<(String, f64)>,
     show_log: bool,
@@ -172,6 +170,7 @@ impl App {
             slots: Default::default(),
             lib,
             selected,
+            lib_filter: String::new(),
             log: Vec::new(),
             toast: None,
             show_log: false,
@@ -233,6 +232,13 @@ impl App {
                     let was_busy = self.running
                         || self.slots.iter().any(|s| s.status.as_ref().map_or(false, |x| matches!(x.state, 1..=3)));
                     self.connected = c;
+                    if !c {
+                        // No link: the last readings are stale, don't show them as live.
+                        for s in &mut self.slots {
+                            s.status = None;
+                            s.busy = false;
+                        }
+                    }
                     if !c && was_busy {
                         let lost = safety::Alarm {
                             slot: None,
@@ -502,6 +508,38 @@ impl App {
                 })
                 .collect(),
         }
+    }
+
+    /// The text of the big start button: which slots start with which program, one line per
+    /// program.
+    fn start_label(&self) -> String {
+        let mut groups: Vec<(String, Vec<usize>)> = Vec::new();
+        for i in self.start_targets(None) {
+            let name = match &self.slots[i].program {
+                Some(_) => self.slot_program_text(i, true).0,
+                None => "the program set on the charger".to_string(),
+            };
+            match groups.iter_mut().find(|g| g.0 == name) {
+                Some(g) => g.1.push(i),
+                None => groups.push((name, vec![i])),
+            }
+        }
+        if groups.is_empty() {
+            return "▶  Start – no cell in the charger".into();
+        }
+        let lines: Vec<String> = groups
+            .iter()
+            .enumerate()
+            .map(|(k, (name, slots))| {
+                let n: Vec<String> = slots.iter().map(|i| (i + 1).to_string()).collect();
+                let list = match n.split_last() {
+                    Some((last, rest)) if !rest.is_empty() => format!("{} & {last}", rest.join(", ")),
+                    _ => n.concat(),
+                };
+                format!("{} {list} with: {name}", if k == 0 { "▶  Start" } else { "      and" })
+            })
+            .collect();
+        lines.join("\n")
     }
 
     /// Ask for confirmation before starting (the start itself runs after "Start").
@@ -1287,6 +1325,8 @@ impl App {
     fn slot_panel(&mut self, ui: &mut egui::Ui, i: usize, size: Vec2) {
         let ble = self.ble.is_some();
         let usb = self.connected;
+        let (prog_title, prog_line) = self.slot_program_text(i, false);
+        let unsent = self.slots[i].unsent;
         let slot = &mut self.slots[i];
         // A cell is in the slot when the charger measures a voltage (empty slots read 0 V)
         // or the slot is busy.
@@ -1337,8 +1377,14 @@ impl App {
                         }
                     });
                 });
-                let prog = slot.program.as_ref().map(|p| p.summary()).unwrap_or_else(|| "no program read".into());
-                ui.add(egui::Label::new(RichText::new(prog).color(Color32::GRAY).size(12.0)).truncate());
+                ui.horizontal(|ui| {
+                    if unsent {
+                        ui.label(RichText::new(" not sent ").small().strong().color(Color32::BLACK).background_color(ACCENT))
+                            .on_hover_text("This program is not in the charger yet");
+                    }
+                    ui.add(egui::Label::new(RichText::new(prog_title).strong().size(14.0)).truncate());
+                });
+                ui.add(egui::Label::new(RichText::new(prog_line).color(Color32::GRAY).size(12.0)).truncate());
                 ui.add_space(4.0);
                 let v = |ui: &mut egui::Ui, on: &mut bool, c: Color32, txt: String, size: f32| {
                     let t = RichText::new(txt).monospace().size(size).color(if *on { c } else { Color32::DARK_GRAY });
@@ -1455,6 +1501,54 @@ impl App {
                 });
                 ui.label(RichText::new("Right-click a program for more options").small().color(Color32::GRAY));
                 ui.add_space(4.0);
+                // Filter: free text, plus a button for every battery type in the library.
+                ui.horizontal(|ui| {
+                    let clear_w = if self.lib_filter.is_empty() { 0.0 } else { 30.0 };
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.lib_filter)
+                            .hint_text("Filter – e.g. AA, 18650, storage")
+                            .desired_width(ui.available_width() - clear_w),
+                    );
+                    if !self.lib_filter.is_empty() && ui.small_button("✕").on_hover_text("Show all programs").clicked() {
+                        self.lib_filter.clear();
+                    }
+                });
+                // One row of battery types and one of modes, each as far as the library has them.
+                // A button adds its word to the filter (or takes it out again).
+                let mut types: Vec<&'static str> = Vec::new();
+                let mut modes: Vec<&'static str> = Vec::new();
+                for s in &self.lib.programs {
+                    if !types.contains(&s.program.type_name()) {
+                        types.push(s.program.type_name());
+                    }
+                    if !modes.contains(&s.program.mode_name()) {
+                        modes.push(s.program.mode_name());
+                    }
+                }
+                for row in [types, modes] {
+                    if row.len() > 1 {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
+                            for t in row {
+                                let on = self.lib_filter.split_whitespace().any(|w| w.eq_ignore_ascii_case(t));
+                                let text = RichText::new(t).small().color(if on { Color32::BLACK } else { Color32::LIGHT_GRAY });
+                                let chip = egui::Button::new(text)
+                                    .fill(if on { ACCENT } else { Color32::from_rgb(44, 47, 54) })
+                                    .corner_radius(9.0);
+                                if ui.add(chip).clicked() {
+                                    let mut words: Vec<&str> =
+                                        self.lib_filter.split_whitespace().filter(|w| !w.eq_ignore_ascii_case(t)).collect();
+                                    if !on {
+                                        words.push(t);
+                                    }
+                                    self.lib_filter = words.join(" ");
+                                }
+                            }
+                        });
+                    }
+                }
+                ui.add_space(4.0);
+                let words: Vec<String> = self.lib_filter.split_whitespace().map(|w| w.to_lowercase()).collect();
 
                 let mut action: Option<LibAction> = None;
                 let list_h = (ui.available_height() - 260.0).max(120.0);
@@ -1467,7 +1561,16 @@ impl App {
                         ui.set_min_size(Vec2::new(ui.available_width(), list_h));
                         egui::ScrollArea::vertical().id_salt("liblist").max_height(list_h).auto_shrink([false, false]).show(ui, |ui| {
                             let n = self.lib.programs.len();
+                            let mut shown = 0;
                             for i in 0..n {
+                                if !words.is_empty() {
+                                    let s = &self.lib.programs[i];
+                                    let hay = format!("{} {} {}", s.name, s.program.summary(), s.note).to_lowercase();
+                                    if !words.iter().all(|w| hay.contains(w)) {
+                                        continue;
+                                    }
+                                }
+                                shown += 1;
                                 let r = library_row(ui, &self.lib.programs[i], self.selected == Some(i));
                                 if r.clicked() || r.secondary_clicked() {
                                     self.selected = Some(i);
@@ -1509,6 +1612,10 @@ impl App {
                                         ui.close_menu();
                                     }
                                 });
+                            }
+                            if n > 0 && shown == 0 {
+                                ui.add_space(8.0);
+                                ui.vertical_centered(|ui| ui.label(RichText::new("No program matches the filter").color(Color32::GRAY)));
                             }
                             if n == 0 {
                                 ui.add_space(8.0);
@@ -1713,6 +1820,62 @@ impl App {
     }
 
     /// Whether a cell is in the slot and what kind it looks like (from its resting voltage).
+    /// What is set for slot `i`, as a title (the library name when the program is a saved one)
+    /// and a line with its main settings.
+    fn slot_program_text(&self, i: usize, programs_tab: bool) -> (String, String) {
+        let slot = &self.slots[i];
+        match &slot.program {
+            Some(p) => {
+                let title = match self.lib.programs.iter().find(|s| &s.program == p) {
+                    Some(s) => s.name.clone(),
+                    None => format!("{} {} (not in library)", p.type_name(), p.mode_name()),
+                };
+                (title, p.summary())
+            }
+            None => match &slot.status {
+                // Over Bluetooth the charger does not send its program, only what it is doing.
+                Some(st) if st.state > 0 && st.state < 128 => (
+                    format!(
+                        "{} {}",
+                        protocol::TYPE_NAMES[st.batt_type.min(protocol::MAX_TYPE) as usize],
+                        protocol::mode_names(st.batt_type)[st.mode.min(4) as usize]
+                    ),
+                    "Set on the charger – its settings can only be read over USB".into(),
+                ),
+                _ => (
+                    "No program".into(),
+                    if programs_tab { "Drag one here from the library" } else { "Choose one on the Programs tab" }.into(),
+                ),
+            },
+        }
+    }
+
+    /// How a slot's tile is shown: empty, a cell without a program, a cell with a program,
+    /// or a cell whose voltage does not fit the battery type set for the slot.
+    fn slot_look(&self, i: usize) -> SlotLook {
+        if !self.can_send() {
+            return SlotLook::Empty;
+        }
+        let Some(st) = &self.slots[i].status else { return SlotLook::Empty };
+        if !(st.mv >= 200 || (st.state > 0 && st.state < 128)) {
+            return SlotLook::Empty;
+        }
+        let busy = st.state > 0 && st.state < 4;
+        if !busy {
+            if let Some((_, types)) = protocol::guess_cell(st.mv) {
+                let prog_type = self.slots[i].program.as_ref().map(|p| p.batt_type).unwrap_or(st.batt_type);
+                if !types.is_empty() && !types.contains(&prog_type) {
+                    return SlotLook::Wrong;
+                }
+            }
+        }
+        if self.slots[i].program.is_some() {
+            SlotLook::Ready
+        } else {
+            SlotLook::Cell
+        }
+    }
+
     fn slot_cell_line(&self, ui: &mut egui::Ui, i: usize) {
         let mut guess_line: Option<(String, &'static str)> = None;
         ui.horizontal(|ui| {
@@ -1781,16 +1944,7 @@ impl App {
         ui.horizontal(|ui| {
             ui.label(RichText::new("Charger slots").size(17.0).strong());
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let any_unsent = self.slots.iter().any(|s| s.unsent);
-                if ui.add_enabled(self.can_send() && any_unsent, egui::Button::new("Send changes")).clicked() {
-                    let slots: Vec<usize> = (0..4).filter(|&i| self.slots[i].unsent && self.slots[i].program.is_some()).collect();
-                    self.request_send(slots);
-                }
-                if ui
-                    .add_enabled(self.connected, egui::Button::new("⟲ Read all"))
-                    .on_disabled_hover_text("Reading programs back needs the USB cable")
-                    .clicked()
-                {
+                if self.connected && ui.button("⟲ Read all").on_hover_text("Read the programs of all slots back from the charger").clicked() {
                     for s in 0..4 {
                         self.send(Cmd::ReadProgram(s));
                     }
@@ -1798,28 +1952,60 @@ impl App {
             });
         });
         ui.add_space(6.0);
-        let sel_name = self.selected.map(|i| self.lib.programs[i].name.clone());
         for i in 0..4 {
-            let occupied = self.can_send()
-                && self.slots[i].status.as_ref().map_or(false, |st| st.mv >= 200 || (st.state > 0 && st.state < 128));
+            let look = self.slot_look(i);
+            let red = Color32::from_rgb(230, 70, 70);
+            let green = Color32::from_rgb(70, 200, 110);
+            let (fill, stroke, icon) = match look {
+                SlotLook::Empty => (Color32::from_rgb(30, 32, 37), ui.style().visuals.widgets.noninteractive.bg_stroke, None),
+                SlotLook::Cell => (Color32::from_rgb(40, 34, 26), Stroke::new(1.5_f32, ACCENT), Some(ACCENT)),
+                SlotLook::Ready => (Color32::from_rgb(24, 40, 30), Stroke::new(1.5_f32, green), Some(green)),
+                SlotLook::Wrong => {
+                    // Blink: a cell with a program that does not fit it.
+                    ctx.request_repaint_after(std::time::Duration::from_millis(100));
+                    let on = (ui.input(|i| i.time) * 2.5) as i64 % 2 == 0;
+                    let c = if on { red } else { Color32::from_rgb(90, 40, 40) };
+                    (if on { Color32::from_rgb(60, 26, 26) } else { Color32::from_rgb(40, 28, 28) }, Stroke::new(2.5_f32, c), Some(c))
+                }
+            };
+            let (prog_title, prog_line) = self.slot_program_text(i, true);
+            // Drag handle under the content (so the buttons keep working), at the place the
+            // tile had in the last frame: drag the tile onto another slot to copy its program.
+            let rect_key = ui.id().with(("slot-rect", i));
+            if self.slots[i].program.is_some() {
+                if let Some(r) = ui.data(|d| d.get_temp::<egui::Rect>(rect_key)) {
+                    let drag = ui
+                        .interact(r, ui.id().with(("slot-drag", i)), egui::Sense::drag())
+                        .on_hover_cursor(egui::CursorIcon::Grab);
+                    drag.dnd_set_drag_payload(DragSlot(i));
+                }
+            }
             let card = egui::Frame::default()
-                .fill(if occupied { Color32::from_rgb(40, 34, 26) } else { Color32::from_rgb(30, 32, 37) })
-                .stroke(if occupied { Stroke::new(1.5_f32, ACCENT) } else { ui.style().visuals.widgets.noninteractive.bg_stroke })
+                .fill(fill)
+                .stroke(stroke)
                 .corner_radius(6.0)
                 .inner_margin(egui::Margin::symmetric(10, 8))
                 .show(ui, |ui| {
                     ui.set_min_width(ui.available_width());
+                    // Text that can be selected would catch the drag of the tile.
+                    ui.style_mut().interaction.selectable_labels = false;
                     ui.horizontal(|ui| {
-                        ui.checkbox(&mut self.slots[i].target, "")
-                            .on_hover_text("Tick to put the selected program in this slot");
-                        ui.add_sized(Vec2::new(48.0, 20.0), egui::Label::new(RichText::new(format!("Slot {}", i + 1)).strong().color(ACCENT)));
-                        let txt = self.slots[i].program.as_ref().map(|p| p.summary()).unwrap_or("—".into());
-                        ui.add(egui::Label::new(RichText::new(txt).monospace().size(12.5)).truncate());
-                        if self.slots[i].unsent {
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                ui.label(RichText::new(" not sent ").small().strong().color(Color32::BLACK).background_color(ACCENT));
+                        if let Some(c) = icon {
+                            battery_icon(ui, c).on_hover_text(match look {
+                                SlotLook::Ready => "A cell is in this slot and it has a program",
+                                SlotLook::Wrong => "The cell does not fit the battery type set for this slot",
+                                _ => "A cell is in this slot, but no program is chosen here",
                             });
                         }
+                        ui.add_sized(Vec2::new(48.0, 20.0), egui::Label::new(RichText::new(format!("Slot {}", i + 1)).strong().color(ACCENT)));
+                        if self.slots[i].unsent {
+                            ui.label(RichText::new(" not sent ").small().strong().color(Color32::BLACK).background_color(ACCENT));
+                        }
+                        ui.add(egui::Label::new(RichText::new(prog_title).strong().size(14.0)).truncate());
+                    });
+                    ui.horizontal(|ui| {
+                        ui.add_space(26.0);
+                        ui.add(egui::Label::new(RichText::new(prog_line).monospace().size(12.5).color(Color32::LIGHT_GRAY)).truncate());
                     });
                     self.slot_cell_line(ui, i);
                     // The voltage mismatch is already shown in the cell line.
@@ -1833,88 +2019,62 @@ impl App {
                     }
                     ui.horizontal(|ui| {
                         ui.add_space(26.0);
-                        if ui.add_enabled(self.connected, egui::Button::new("Read")).on_disabled_hover_text("Needs the USB cable").clicked() {
+                        // The charger only sends its programs back over USB.
+                        if self.connected && ui.button("Read").on_hover_text("Read this slot's program back from the charger").clicked() {
                             self.send(Cmd::ReadProgram(i as u8));
                         }
                         let has = self.slots[i].program.is_some();
                         if ui.add_enabled(self.can_send() && has, egui::Button::new("Send")).clicked() {
                             self.request_send(vec![i]);
                         }
-                        if ui.add_enabled(has, egui::Button::new("Save to library")).clicked() {
+                        let in_lib = self.slots[i].program.as_ref().map_or(true, |p| self.lib.programs.iter().any(|s| &s.program == p));
+                        if !in_lib && ui.button("Save to library").clicked() {
                             let p = self.slots[i].program.clone().unwrap();
                             let name = self.lib.unique_name(&format!("Slot {} – {}", i + 1, p.summary()));
                             self.lib.programs.push(Saved { name, note: String::new(), program: p });
                             self.selected = Some(self.lib.programs.len() - 1);
                             self.save_lib(ctx);
                         }
-                        ui.add_enabled_ui(has, |ui| {
-                            egui::ComboBox::from_id_salt(("copy", i))
-                                .width(96.0)
-                                .selected_text("Copy to…")
-                                .show_ui(ui, |ui| {
-                                    for t in 1..=4 {
-                                        if t != i + 1 {
-                                            ui.selectable_value(&mut self.slots[i].copy_to, t, format!("Slot {t}"));
-                                        }
-                                    }
-                                    ui.selectable_value(&mut self.slots[i].copy_to, 5, "All slots");
-                                });
-                        });
-                    });
-                    let to = self.slots[i].copy_to;
-                    if to != 0 {
-                        self.slots[i].copy_to = 0;
-                        if let Some(p) = self.slots[i].program.clone() {
-                            for t in 0..4 {
-                                if t != i && (to == 5 || to == t + 1) {
-                                    self.slots[t].program = Some(p.clone());
-                                    self.slots[t].unsent = true;
-                                }
-                            }
-                            self.say(ctx, "Copied – press ‘Send changes’ or ‘Start’");
+                        if ui
+                            .add_enabled(has, egui::Button::new("Clear"))
+                            .on_hover_text("Take the program out of this slot here in the app. The charger keeps whatever was last sent to it.")
+                            .clicked()
+                        {
+                            self.slots[i].program = None;
+                            self.slots[i].unsent = false;
                         }
-                    }
+                    });
                 });
-            // Drop target for a program dragged from the library.
-            if card.response.dnd_hover_payload::<DragProgram>().is_some() {
+            ui.data_mut(|d| d.insert_temp(rect_key, card.response.rect));
+            // Drop target for a program dragged from the library or from another slot.
+            let from_slot = card.response.dnd_hover_payload::<DragSlot>().map_or(false, |d| d.0 != i);
+            if card.response.dnd_hover_payload::<DragProgram>().is_some() || from_slot {
                 ui.painter().rect_stroke(card.response.rect, 6.0, Stroke::new(2.5_f32, ACCENT), egui::StrokeKind::Inside);
             }
-            if let Some(d) = card.response.dnd_release_payload::<DragProgram>() {
+            // Releasing takes the payload whatever its kind, so first look which kind it is.
+            let dropped: Option<Program> = if card.response.dnd_hover_payload::<DragProgram>().is_some() {
+                card.response.dnd_release_payload::<DragProgram>().and_then(|d| self.lib.programs.get(d.0).map(|s| s.program.clone()))
+            } else if let Some(d) = card.response.dnd_release_payload::<DragSlot>() {
+                if d.0 != i { self.slots[d.0].program.clone() } else { None }
+            } else {
+                None
+            };
+            if let Some(program) = dropped {
                 let running = self.slots[i].busy
                     || self.slots[i].status.as_ref().map_or(false, |st| st.state > 0 && st.state < 4);
                 if running {
                     self.say(ctx, format!("Slot {} is busy – stop it before changing its program", i + 1));
-                } else if let Some(saved) = self.lib.programs.get(d.0) {
-                    self.slots[i].program = Some(saved.program.clone());
+                } else {
+                    self.slots[i].program = Some(program);
                     self.slots[i].unsent = true;
-                    self.say(ctx, "Copied – press ‘Send changes’ or ‘Start’");
+                    self.say(ctx, "Copied – press ‘Send’ or ‘Start’");
                 }
             }
             ui.add_space(4.0);
         }
         ui.add_space(4.0);
-        let targets: Vec<usize> = (0..4).filter(|&i| self.slots[i].target).collect();
-        let label = match &sel_name {
-            Some(n) => format!("Put ‘{n}’ in the ticked slots"),
-            None => "Pick a program first".into(),
-        };
-        let full = Vec2::new(ui.available_width(), 30.0);
-        if ui.add_enabled(sel_name.is_some() && !targets.is_empty(), egui::Button::new(label).min_size(full)).clicked() {
-            let p = self.lib.programs[self.selected.unwrap()].program.clone();
-            for &t in &targets {
-                self.slots[t].program = Some(p.clone());
-                self.slots[t].unsent = true;
-                if self.can_send() {
-                    self.send(Cmd::WriteProgram(t as u8, p.clone()));
-                    self.slots[t].unsent = false;
-                }
-            }
-            if !self.can_send() {
-                self.say(ctx, "Ready – it is sent once the charger is connected and you press Start");
-            }
-        }
-        ui.add_space(6.0);
-        let start = egui::Button::new(RichText::new(if self.running { "■  Stop all slots" } else { "▶  Start cycle" }).strong().color(Color32::WHITE))
+        let start_text = if self.running { "■  Stop all slots".to_string() } else { self.start_label() };
+        let start = egui::Button::new(RichText::new(start_text).strong().color(Color32::WHITE))
             .fill(if self.running { Color32::from_rgb(190, 60, 60) } else { Color32::from_rgb(40, 150, 80) })
             .min_size(Vec2::new(ui.available_width(), 36.0));
         if ui.add(start).clicked() {
@@ -2007,6 +2167,29 @@ fn card<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
 
 /// Drag-and-drop payload: index of a library program being dragged to a slot.
 struct DragProgram(usize);
+
+#[derive(Clone, Copy, PartialEq)]
+enum SlotLook {
+    Empty,
+    Cell,
+    Ready,
+    Wrong,
+}
+
+/// A small battery, drawn (the fonts have no such sign).
+fn battery_icon(ui: &mut egui::Ui, c: Color32) -> egui::Response {
+    let (rect, r) = ui.allocate_exact_size(Vec2::new(24.0, 13.0), egui::Sense::hover());
+    let body = egui::Rect::from_min_max(rect.min, rect.max - Vec2::new(3.0, 0.0));
+    let p = ui.painter();
+    p.rect_stroke(body, 2.0, Stroke::new(1.5_f32, c), egui::StrokeKind::Inside);
+    p.rect_filled(body.shrink(3.0), 1.0, c);
+    p.rect_filled(egui::Rect::from_min_max(Pos2::new(body.max.x, rect.center().y - 3.0), Pos2::new(rect.max.x, rect.center().y + 3.0)), 1.0, c);
+    r
+}
+
+/// A slot's program being dragged to another slot.
+#[derive(Clone, Copy)]
+struct DragSlot(usize);
 
 /// One program in the library list: name on top, summary below, full width.
 fn library_row(ui: &mut egui::Ui, s: &Saved, selected: bool) -> egui::Response {

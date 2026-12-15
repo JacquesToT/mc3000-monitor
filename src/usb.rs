@@ -43,6 +43,8 @@ pub enum Ev {
 }
 
 const POLL: Duration = Duration::from_millis(250);
+/// No answer from the charger over Bluetooth for this long = connection lost.
+const BT_SILENCE: Duration = Duration::from_secs(5);
 
 pub fn spawn(rx: Receiver<Cmd>, tx: Sender<Ev>, ctx: eframe::egui::Context) {
     std::thread::spawn(move || run(rx, tx, ctx));
@@ -75,6 +77,9 @@ fn run(rx: Receiver<Cmd>, tx: Sender<Ev>, ctx: eframe::egui::Context) {
     let mut bt_slot: u8 = 0;
     let mut bt_last_try = Instant::now() - Duration::from_secs(60);
     let mut bt_raw_logged = 0;
+    // When the charger last answered over Bluetooth: it answers every status request, so a
+    // long silence means it is switched off or out of range (macOS does not always report that).
+    let mut bt_last_rx = Instant::now();
     // Bluetooth packets waiting to go out, each with the pause after it (as the Android app).
     let mut bt_queue: VecDeque<([u8; 20], u64)> = VecDeque::new();
     let mut bt_next = Instant::now();
@@ -145,8 +150,11 @@ fn run(rx: Receiver<Cmd>, tx: Sender<Ev>, ctx: eframe::egui::Context) {
 
         // Bluetooth link: poll status of each slot, read notifications.
         if let (Some(b), Some(rt)) = (bt.as_ref(), rt.as_ref()) {
-            if !b.alive() {
-                bt = None;
+            if !b.alive() || bt_last_rx.elapsed() >= BT_SILENCE {
+                if let Some(b) = bt.take() {
+                    b.disconnect(rt);
+                }
+                bt_last_try = Instant::now();
                 send(Ev::Connected(None));
                 send(Ev::Log("Bluetooth connection lost".into()));
                 continue;
@@ -173,6 +181,7 @@ fn run(rx: Receiver<Cmd>, tx: Sender<Ev>, ctx: eframe::egui::Context) {
                 }
             }
             while let Ok(n) = b.rx.recv_timeout(Duration::from_millis(20)) {
+                bt_last_rx = Instant::now();
                 match protocol::ble_status(&n) {
                     Some(st) => send(Ev::Status(st)),
                     None => {
@@ -249,6 +258,7 @@ fn run(rx: Receiver<Cmd>, tx: Sender<Ev>, ctx: eframe::egui::Context) {
                             send(Ev::Log(format!("Bluetooth connected to {}", b.name)));
                             send(Ev::Connected(Some(LinkKind::Ble(b.name.clone()))));
                             bt_raw_logged = 0;
+                            bt_last_rx = Instant::now();
                             ble_log(&format!("=== connected to {} ===", b.name));
                             bt_queue.clear();
                             bt = Some(b);
