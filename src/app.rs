@@ -12,21 +12,21 @@ mod libphoto;
 mod share;
 
 // Palette ("Grafiet"): every colour of the app comes from here.
-const BG: Color32 = Color32::from_rgb(0x16, 0x18, 0x1d);
+const BG: Color32 = Color32::from_rgb(0x12, 0x14, 0x19);
 /// The right-hand column (charger slots).
-const SIDE: Color32 = Color32::from_rgb(0x1a, 0x1d, 0x23);
+const SIDE: Color32 = Color32::from_rgb(0x1b, 0x1e, 0x25);
 /// Cards and windows.
-const SURFACE: Color32 = Color32::from_rgb(0x1c, 0x1f, 0x26);
+const SURFACE: Color32 = Color32::from_rgb(0x1f, 0x23, 0x2b);
 /// Input fields and slot rows.
-const FIELD: Color32 = Color32::from_rgb(0x20, 0x24, 0x2c);
-const SELECTED: Color32 = Color32::from_rgb(0x26, 0x2a, 0x33);
-const HOVER: Color32 = Color32::from_rgb(0x1f, 0x22, 0x29);
-const LINE: Color32 = Color32::from_rgb(0x2a, 0x2e, 0x37);
+const FIELD: Color32 = Color32::from_rgb(0x25, 0x2a, 0x33);
+const SELECTED: Color32 = Color32::from_rgb(0x2d, 0x32, 0x3d);
+const HOVER: Color32 = Color32::from_rgb(0x23, 0x27, 0x30);
+const LINE: Color32 = Color32::from_rgb(0x32, 0x37, 0x43);
 const TEXT: Color32 = Color32::from_rgb(0xe6, 0xe8, 0xec);
 const MUTED: Color32 = Color32::from_rgb(0x9a, 0xa1, 0xae);
 const ACCENT: Color32 = Color32::from_rgb(0x5e, 0xb0, 0xef);
 const ON_ACCENT: Color32 = Color32::from_rgb(0x0b, 0x1a, 0x26);
-const CHIP: Color32 = Color32::from_rgb(0x23, 0x27, 0x30);
+const CHIP: Color32 = Color32::from_rgb(0x2a, 0x2f, 0x3a);
 const CHIP_TEXT: Color32 = Color32::from_rgb(0xc3, 0xc8, 0xd2);
 const CHIP_ON: Color32 = Color32::from_rgb(0x24, 0x40, 0x5a);
 const CHIP_ON_TEXT: Color32 = Color32::from_rgb(0xcf, 0xe6, 0xfb);
@@ -38,8 +38,8 @@ const WRONG_BG: Color32 = Color32::from_rgb(0x4a, 0x22, 0x25);
 const WRONG_FG: Color32 = Color32::from_rgb(0xff, 0xa8, 0xa8);
 const WARN: Color32 = Color32::from_rgb(0xd9, 0xb3, 0x6a);
 /// The slot number's disc, the border of an empty slot and of the "+ Add" photo tile.
-const DISC: Color32 = Color32::from_rgb(0x2c, 0x31, 0x3b);
-const DASH: Color32 = Color32::from_rgb(0x34, 0x3a, 0x46);
+const DISC: Color32 = Color32::from_rgb(0x35, 0x3b, 0x47);
+const DASH: Color32 = Color32::from_rgb(0x3d, 0x44, 0x51);
 const DASH_ADD: Color32 = Color32::from_rgb(0x4a, 0x51, 0x60);
 /// The connection dot when a charger is connected.
 const ONLINE: Color32 = Color32::from_rgb(0x4c, 0xc3, 0x8a);
