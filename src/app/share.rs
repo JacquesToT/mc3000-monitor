@@ -108,6 +108,209 @@ fn to_json(v: &impl Serialize) -> Vec<u8> {
     b
 }
 
+// ---------- a first guess at the cell, from a library program ----------
+
+/// Brands as they are written. The first word(s) of a program's name are looked up here.
+const BRANDS: [&str; 31] = [
+    "Panasonic", "Sanyo", "Samsung", "LG", "Sony", "Murata", "Molicel", "Fujitsu", "GP", "IKEA", "Duracell", "Varta",
+    "Energizer", "Ansmann", "Nitecore", "Keeppower", "Vapcell", "Xtar", "EVE", "Tenergy", "EBL", "Amazon Basics",
+    "Powerex", "Fenix", "Olight", "Liitokala", "Efest", "Sofirn", "Lishen", "Kodak", "Philips",
+];
+/// Words for the program rather than the cell; dropped at the ends of the model (and
+/// "capacity test").
+const MODE_WORDS: [&str; 13] = [
+    "charge", "charging", "discharge", "discharging", "storage", "store", "cycle", "cycles", "cycling", "refresh",
+    "break-in", "breakin", "test",
+];
+/// Chemistries and filler words that are no part of a model.
+const NOT_MODEL: [&str; 20] = [
+    "liion", "li-ion", "lion", "lipo", "life", "lifepo4", "lfp", "lihv", "nimh", "ni-mh", "nicd", "ni-cd", "nizn",
+    "ni-zn", "lto", "na-ion", "cell", "cells", "size", "battery",
+];
+
+/// What the share window fills in for a library program. All of it stays editable.
+#[derive(Debug, Default, PartialEq)]
+struct Guess {
+    brand: String,
+    model: String,
+    size: String,
+    /// The program's name in the database.
+    name: String,
+}
+
+/// Text outside brackets (with a space where a bracket group was), and the text of each group.
+fn split_groups(s: &str) -> (String, Vec<String>) {
+    let (mut top, mut groups, mut cur, mut depth) = (String::new(), Vec::new(), String::new(), 0);
+    for c in s.chars() {
+        match c {
+            '(' | '[' => {
+                if depth == 0 {
+                    cur.clear();
+                    top.push(' ');
+                } else {
+                    cur.push(c);
+                }
+                depth += 1;
+            }
+            ')' | ']' if depth > 0 => {
+                depth -= 1;
+                if depth == 0 {
+                    groups.push(std::mem::take(&mut cur));
+                } else {
+                    cur.push(c);
+                }
+            }
+            _ if depth > 0 => cur.push(c),
+            _ => top.push(c),
+        }
+    }
+    if depth > 0 {
+        groups.push(cur);
+    }
+    (top, groups)
+}
+
+/// Every cell size `text` names: a size as a word of its own ("AA", "(AAA)", "18650"), inside
+/// a model code ("INR18650-25R"), and C or D only as "(C)" or next to "size" / "cell".
+fn sizes_named(text: &str) -> Vec<&'static str> {
+    let (top, groups) = split_groups(text);
+    let mut out: Vec<&'static str> = Vec::new();
+    for (i, seg) in std::iter::once(&top).chain(&groups).enumerate() {
+        let toks: Vec<String> = seg.split(|c: char| !c.is_alphanumeric()).filter(|t| !t.is_empty()).map(|t| t.to_uppercase()).collect();
+        for (k, t) in toks.iter().enumerate() {
+            let near = |w: &[&str]| [k.wrapping_sub(1), k + 1].iter().any(|&j| toks.get(j).map_or(false, |n| w.contains(&n.as_str())));
+            let mut hits: Vec<&str> = Vec::new();
+            match t.as_str() {
+                "AAAA" | "AAA" | "AA" => hits.push(t),
+                "C" | "D" if (i > 0 && toks.len() == 1) || near(&["SIZE", "CELL", "CELLS", "BATTERY"]) => hits.push(t),
+                _ => hits.extend(t.split(|c: char| !c.is_ascii_digit()).filter(|r| r.len() == 5)),
+            }
+            for h in hits {
+                if let Some(size) = SIZES.iter().find(|s| **s == h && **s != "other") {
+                    if !out.contains(size) {
+                        out.push(size);
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// A word without the punctuation around it, in lower case.
+fn bare(w: &str) -> String {
+    w.trim_matches(|c: char| !c.is_alphanumeric()).to_lowercase()
+}
+
+/// A setting rather than a name: "1A", "0.5C", "950mA", "4.20V", "2000mAh", "0.95".
+fn is_value(w: &str) -> bool {
+    let w = bare(w);
+    if !w.starts_with(|c: char| c.is_ascii_digit()) {
+        return false;
+    }
+    let cut = w.find(|c: char| !(c.is_ascii_digit() || c == '.' || c == ',')).unwrap_or(w.len());
+    let (num, unit) = w.split_at(cut);
+    match unit {
+        "" => num.contains(['.', ',']),
+        _ => ["a", "ma", "mah", "v", "mv", "c", "w", "h", "min"].contains(&unit),
+    }
+}
+
+/// Drops words for the program (mode words, values, lone punctuation) from both ends.
+fn trim_mode_words(words: &mut Vec<&str>) {
+    let noise = |w: &str| {
+        let b = bare(w);
+        b.is_empty() || is_value(w) || MODE_WORDS.contains(&b.as_str()) || ["a", "ma", "mah", "v", "mv"].contains(&b.as_str())
+    };
+    let test = |a: &str, b: &str| bare(a) == "capacity" && bare(b) == "test";
+    loop {
+        let n = words.len();
+        if n >= 2 && test(words[n - 2], words[n - 1]) {
+            words.truncate(n - 2);
+        } else if words.last().map_or(false, |w| noise(w)) {
+            words.pop();
+        } else {
+            break;
+        }
+    }
+    loop {
+        if words.len() >= 2 && test(words[0], words[1]) {
+            words.drain(..2);
+        } else if words.first().map_or(false, |w| noise(w)) {
+            words.remove(0);
+        } else {
+            break;
+        }
+    }
+}
+
+/// The program's settings as a short name, for when the library name describes the cell.
+fn mode_label(p: &Program) -> String {
+    let amps = |ma: u16| format!("{:.2}", ma as f32 / 1000.0).trim_end_matches('0').trim_end_matches('.').to_string();
+    match p.mode {
+        crate::protocol::MODE_CHARGE => format!("Charge {} A", amps(p.charge_current)),
+        crate::protocol::MODE_DISCHARGE => format!("Discharge {} A", amps(p.discharge_current)),
+        crate::protocol::MODE_STORAGE if crate::protocol::is_li(p.batt_type) => format!("Storage {:.2} V", p.charge_end_v as f32 / 1000.0),
+        crate::protocol::MODE_CYCLE => format!("Cycle {}× {}", p.cycle_count, crate::protocol::CYCLE_MODES[p.cycle_mode.min(3) as usize]),
+        _ => p.mode_name().to_string(),
+    }
+}
+
+/// A first guess at the cell (brand, model, size) and the program's name, from the name and
+/// note of a library program. Left empty where it is not clear.
+fn guess_cell(name: &str, note: &str, p: &Program) -> Guess {
+    let one = |v: Vec<&str>| if v.len() == 1 { v[0].to_string() } else { String::new() };
+    let in_name = sizes_named(name);
+    let (top, _) = split_groups(name);
+    let mut words: Vec<&str> = top.split_whitespace().collect();
+    trim_mode_words(&mut words);
+    let mut brand = String::new();
+    for b in BRANDS {
+        let bw: Vec<&str> = b.split(' ').collect();
+        if words.len() >= bw.len() && words.iter().zip(&bw).all(|(w, b)| bare(w) == b.to_lowercase()) {
+            words.drain(..bw.len());
+        } else if words.first().map_or(false, |w| bare(w) == b.replace(' ', "").to_lowercase()) {
+            words.remove(0);
+        } else {
+            continue;
+        }
+        brand = b.to_string();
+        break;
+    }
+    if brand.is_empty() && words.first().map_or(false, |w| bare(w) == "eneloop") {
+        brand = "Panasonic".into();
+    }
+    if brand.is_empty() && in_name.is_empty() {
+        // The name is not about the cell: keep it as the program's name.
+        return Guess { size: one(sizes_named(note)), name: name.trim().to_string(), ..Default::default() };
+    }
+    let size = if in_name.is_empty() { one(sizes_named(note)) } else { one(in_name) };
+    let drop = |b: &str| {
+        let sized = SIZES.iter().any(|s| *s != "other" && s.to_lowercase() == b) && (b.len() > 1 || b == size.to_lowercase());
+        sized || NOT_MODEL.contains(&b)
+    };
+    // Also "C-cell", "AA-size".
+    words.retain(|w| {
+        let b = bare(w);
+        !(drop(&b) || (b.contains('-') && b.split('-').all(drop)))
+    });
+    trim_mode_words(&mut words);
+    let model: Vec<&str> = words.iter().map(|w| if bare(w) == "eneloop" { "eneloop" } else { w }).collect();
+    let model = model.join(" ").trim_matches(|c: char| c.is_whitespace() || ",;:-–—/".contains(c)).to_string();
+    Guess { brand, model, size, name: mode_label(p) }
+}
+
+/// The database cell that a guessed new cell already is: the same battery type, and the
+/// same brand and model or the same folder name.
+fn known_cell<'a>(f: &Form, cells: &'a [DbCell]) -> Option<&'a DbCell> {
+    let (b, m) = (f.brand.trim().to_lowercase(), f.model.trim().to_lowercase());
+    if b.is_empty() || m.is_empty() {
+        return None;
+    }
+    let slug = cell_slug(&b, &m);
+    cells.iter().find(|c| c.batt_type == f.batt_type && ((c.brand.to_lowercase() == b && c.model.to_lowercase() == m) || c.slug == slug))
+}
+
 /// A photo of the cell after the change.
 #[derive(Clone, Debug, PartialEq)]
 enum PhotoSrc {
@@ -339,6 +542,8 @@ struct Form {
     agree: bool,
     /// What the edit started from, to see whether anything changed.
     orig: String,
+    /// Shared from the library: choose the matching database cell once the list is loaded.
+    pick: bool,
     run: Run,
 }
 
@@ -363,6 +568,7 @@ impl Form {
             lib_pick: None,
             agree: false,
             orig: String::new(),
+            pick: false,
             run: Run::default(),
         }
     }
@@ -1052,8 +1258,14 @@ impl App {
         f.program = s.program.clone();
         f.batt_type = s.program.batt_type;
         f.capacity = s.program.capacity as u32;
-        f.name = s.name.chars().filter(|c| !bad_char(*c)).take(60).collect();
+        let g = guess_cell(&s.name, &s.note, &s.program);
+        let clean = |t: &str, n: usize| -> String { t.chars().filter(|c| !bad_char(*c)).take(n).collect() };
+        f.brand = clean(&g.brand, 60);
+        f.model = clean(&g.model, 60);
+        f.size = g.size;
+        f.name = clean(&g.name, 60);
         f.note = s.note.chars().map(|c| if c.is_control() { ' ' } else { c }).filter(|c| !bad_char(*c)).take(300).collect();
+        f.pick = true;
         self.share_show(ctx, f);
     }
 
@@ -1239,6 +1451,14 @@ impl App {
     /// The share / edit / delete window; drawn from `update`, so it works on every tab.
     pub(super) fn share_window(&mut self, ctx: &egui::Context) {
         let Some(mut f) = self.share.form.take() else { return };
+        if f.pick && !self.db.is_loading() {
+            f.pick = false;
+            if let Some(c) = known_cell(&f, self.db.cells()).filter(|_| f.new_cell) {
+                f.new_cell = false;
+                f.slug = Some(c.slug.clone());
+                f.search = format!("{} {}", c.brand, c.model);
+            }
+        }
         let probs = problems(&f, self.share.login.as_deref(), self.db.cells());
         let title = match f.kind {
             Kind::SignIn => "Sign in to GitHub",
@@ -1678,6 +1898,94 @@ mod tests {
         image::DynamicImage::ImageRgb8(noisy(30, 30)).write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
         assert_eq!(&shrink_photo(&png).unwrap()[..3], b"\xff\xd8\xff");
         assert!(shrink_photo(b"not a photo").is_err());
+    }
+
+    fn guess(name: &str, note: &str) -> (String, String, String, String) {
+        let mut p = Program::default();
+        p.set_type(6);
+        p.set_charge_current(950);
+        let g = guess_cell(name, note, &p);
+        (g.brand, g.model, g.size, g.name)
+    }
+
+    fn g4(b: &str, m: &str, s: &str, n: &str) -> (String, String, String, String) {
+        (b.into(), m.into(), s.into(), n.into())
+    }
+
+    #[test]
+    fn the_cell_is_guessed_from_the_name() {
+        let charge = "Charge 0.95 A";
+        assert_eq!(guess("Panasonic eneloop BK-3MCDE (AA) (2)", ""), g4("Panasonic", "eneloop BK-3MCDE", "AA", charge));
+        assert_eq!(guess("Panasonic eneloop BK-3MCDE (AA)", ""), g4("Panasonic", "eneloop BK-3MCDE", "AA", charge));
+        assert_eq!(guess("18650 LiIon charge", ""), g4("", "", "18650", charge));
+        assert_eq!(guess("GP 80AAAHCL (Ni-MH AAA HRM03)", ""), g4("GP", "80AAAHCL", "AAA", charge));
+        assert_eq!(guess("Eneloop AA charge", ""), g4("Panasonic", "eneloop", "AA", charge));
+        assert_eq!(guess("Samsung INR18650-25R – Charge 1A", ""), g4("Samsung", "INR18650-25R", "18650", charge));
+        assert_eq!(guess("samsung 25R (INR18650-25R) 0.5C", ""), g4("Samsung", "25R", "18650", charge));
+        assert_eq!(guess("AmazonBasics AA 2000mAh", ""), g4("Amazon Basics", "", "AA", charge));
+        assert_eq!(guess("amazon basics High Capacity AAA", ""), g4("Amazon Basics", "High Capacity", "AAA", charge));
+        assert_eq!(guess("Molicel P42A Li-ion 21700 capacity test", ""), g4("Molicel", "P42A", "21700", charge));
+        assert_eq!(guess("Ikea Ladda AAA", ""), g4("IKEA", "Ladda", "AAA", charge));
+        assert_eq!(guess("Varta Baby (C)", ""), g4("Varta", "Baby", "C", charge));
+        assert_eq!(guess("Duracell size D", ""), g4("Duracell", "", "D", charge));
+        assert_eq!(guess("Ansmann C-cell", ""), g4("Ansmann", "", "C", charge));
+    }
+
+    #[test]
+    fn unclear_names_are_left_empty() {
+        // No brand and no size: the name is the program's own.
+        assert_eq!(guess("My fast charge", ""), g4("", "", "", "My fast charge"));
+        // C and D only next to "size" / "cell" or as "(C)".
+        assert_eq!(guess("Vitamin C charge", ""), g4("", "", "", "Vitamin C charge"));
+        assert_eq!(guess("Varta C 3000", ""), g4("Varta", "C 3000", "", "Charge 0.95 A"));
+        // AA does not match inside AAA or a model code, and two sizes are left open.
+        assert_eq!(guess("GP 80AAAHCL", "").2, "");
+        assert_eq!(guess("Xtar AA/AAA charge", "").2, "");
+        assert_eq!(guess("Samsung 25R", "for AA and 18650 cells").2, "");
+        // The note helps with the size, not with the brand or model.
+        assert_eq!(guess("Slow charge", "For the Eneloop AA cells in the remote"), g4("", "", "AA", "Slow charge"));
+        assert_eq!(guess("Keeppower 3500", "spare 18650 for the torch"), g4("Keeppower", "3500", "18650", "Charge 0.95 A"));
+        // Sizes and model codes.
+        assert_eq!(sizes_named("INR21700-50E"), vec!["21700"]);
+        assert_eq!(sizes_named("Varta 56706 (AAAA)"), vec!["AAAA"]);
+        assert!(sizes_named("HR6 1.2V 2000mAh").is_empty());
+    }
+
+    #[test]
+    fn program_names_from_the_mode() {
+        let mut p = Program::default();
+        p.set_type(0);
+        p.set_charge_current(1000);
+        assert_eq!(mode_label(&p), "Charge 1 A");
+        p.set_mode(crate::protocol::MODE_STORAGE);
+        p.charge_end_v = 3800;
+        assert_eq!(mode_label(&p), "Storage 3.80 V");
+        p.set_discharge_current(500);
+        p.set_mode(crate::protocol::MODE_DISCHARGE);
+        assert_eq!(mode_label(&p), "Discharge 0.5 A");
+        p.set_mode(1);
+        assert_eq!(mode_label(&p), "Refresh");
+        p.set_type(3);
+        p.set_mode(crate::protocol::MODE_BREAKIN);
+        assert_eq!(mode_label(&p), "Break-in");
+        p.set_mode(crate::protocol::MODE_CYCLE);
+        assert!(mode_label(&p).starts_with("Cycle "));
+    }
+
+    #[test]
+    fn a_known_cell_is_found() {
+        let mut c = db_cell("panasonic-eneloop-bk-3mcde", "me", &["me--p.json"]);
+        (c.brand, c.model, c.batt_type) = ("Panasonic".into(), "eneloop BK-3MCDE".into(), 6);
+        let cells = vec![c];
+        let mut f = Form::new(Kind::Share);
+        (f.brand, f.model, f.batt_type) = ("PANASONIC".into(), "Eneloop bk-3mcde".into(), 6);
+        assert!(known_cell(&f, &cells).is_some());
+        f.model = "eneloop BK 3MCDE".into(); // same folder name
+        assert!(known_cell(&f, &cells).is_some());
+        f.batt_type = 3; // another battery type
+        assert!(known_cell(&f, &cells).is_none());
+        (f.batt_type, f.brand) = (6, String::new());
+        assert!(known_cell(&f, &cells).is_none());
     }
 
     /// A photo in the window, ready to send (as after "Add photos…").

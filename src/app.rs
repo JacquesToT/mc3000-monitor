@@ -1854,6 +1854,14 @@ impl App {
                         if program_editor(ui, saved, &self.app_settings.safety) {
                             self.save_lib(&ctx);
                         }
+                        ui.add_space(8.0);
+                        let share = ui
+                            .add_enabled(!self.lib.programs[i].unchecked(), egui::Button::new("Share to database…"))
+                            .on_hover_text("Share this program and its cell with the open cell database")
+                            .on_disabled_hover_text("Mark it as checked first");
+                        if share.clicked() {
+                            self.share_open(&ctx, i);
+                        }
                     } else {
                         ui.label(RichText::new("Pick a program on the left or click + New.").color(Color32::GRAY));
                     }
