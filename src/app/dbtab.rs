@@ -1,8 +1,8 @@
 //! The Database tab: browse the open cell database and copy programs to the library.
 
 use super::{card, program_rows, warning_lines, App, ACCENT, C_TEMP, WARN};
-use crate::celldb::{self, DbCell, Index, Msg};
-use crate::library::{Origin, Saved};
+use crate::celldb::{self, DbCell, DbProgram, Index, Msg};
+use crate::library::{Library, Origin, Saved};
 use crate::protocol::TYPE_NAMES;
 use crate::safety;
 use eframe::egui::{self, Color32, Pos2, RichText, Vec2};
@@ -31,7 +31,9 @@ pub struct DbState {
     /// Photo shown large (key).
     big: Option<String>,
     /// Program waiting for the "add to library" confirmation: (cell slug, program index).
-    add: Option<(String, usize)>,
+    /// The program (cell slug, index) to add to the library after the question, and the slot
+    /// to put it in as well.
+    add: Option<(String, usize, Option<usize>)>,
 }
 
 impl Default for DbState {
@@ -422,20 +424,12 @@ impl App {
             ui.label(RichText::new(format!("Programs ({})", c.programs.len())).size(17.0).strong());
             ui.add_space(4.0);
             for (k, p) in c.programs.iter().enumerate() {
-                let in_lib = self
-                    .lib
-                    .programs
-                    .iter()
-                    .any(|s| s.program == p.program && s.origin.as_ref().map_or(false, |o| o.cell == c.slug && o.by == p.by));
+                let in_lib = in_library(&self.lib, &p.program).is_some();
                 card(ui, |ui| {
                     ui.horizontal(|ui| {
                         ui.label(RichText::new(&p.name).size(15.0).strong());
                         ui.label(RichText::new(format!("by {}", p.by)).color(Color32::GRAY));
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            let b = egui::Button::new(if in_lib { "In library" } else { "Add to library" });
-                            if ui.add_enabled(!in_lib, b).clicked() {
-                                self.db.add = Some((c.slug.clone(), k));
-                            }
                             if own(&p.by) {
                                 // A cell needs a program: deleting the only one deletes the cell (if it is yours).
                                 let only = c.programs.len() <= 1;
@@ -468,6 +462,33 @@ impl App {
                         }
                     });
                     warning_lines(ui, &safety::check_program(&p.program, None, &self.app_settings.safety));
+                    ui.add_space(6.0);
+                    ui.horizontal_wrapped(|ui| {
+                        let add = if in_lib {
+                            egui::Button::new(RichText::new("In your library").size(15.0))
+                        } else {
+                            egui::Button::new(RichText::new("Add to my library").size(15.0).strong().color(Color32::BLACK)).fill(ACCENT)
+                        };
+                        let r = ui
+                            .add_enabled(!in_lib, add.min_size(Vec2::new(170.0, 32.0)))
+                            .on_hover_text("Copy this program to your library, marked unchecked until you compare it with your cell")
+                            .on_disabled_hover_text("A program with exactly these settings is in your library already");
+                        if r.clicked() {
+                            self.db.add = Some((c.slug.clone(), k, None));
+                        }
+                        ui.add_space(16.0);
+                        ui.label(RichText::new("Put in a slot:").size(15.0));
+                        for s in 0..4 {
+                            let b = egui::Button::new(RichText::new(format!("Slot {}", s + 1)).size(15.0)).min_size(Vec2::new(76.0, 32.0));
+                            let hint = format!(
+                                "Put this program in slot {} (and in your library). It is not sent yet: that happens with Send or Start.",
+                                s + 1
+                            );
+                            if ui.add(b).on_hover_text(hint).clicked() {
+                                self.db.add = Some((c.slug.clone(), k, Some(s)));
+                            }
+                        }
+                    });
                 });
                 ui.add_space(6.0);
             }
@@ -500,7 +521,7 @@ impl App {
             }
         }
 
-        let Some((slug, k)) = self.db.add.clone() else { return };
+        let Some((slug, k, slot)) = self.db.add.clone() else { return };
         let found = self
             .db
             .index
@@ -512,7 +533,11 @@ impl App {
             return;
         };
         let (mut go, mut cancel) = (false, false);
-        egui::Window::new("Add to library?").collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO).show(ctx, |ui| {
+        let (title, ok) = match slot {
+            Some(s) => (format!("Put in slot {}?", s + 1), format!("Put in slot {}", s + 1)),
+            None => ("Add to my library?".to_string(), "Add to my library".to_string()),
+        };
+        egui::Window::new(title).id(egui::Id::new("db_add")).collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO).show(ctx, |ui| {
             ui.set_max_width(460.0);
             ui.label(RichText::new(format!("{} {} – {}", c.brand, c.model, p.name)).strong());
             ui.label(RichText::new(p.program.summary()).monospace());
@@ -529,9 +554,19 @@ impl App {
                 .wrap(),
             );
             warning_lines(ui, &safety::check_program(&p.program, None, &self.app_settings.safety));
+            if slot.is_some() {
+                ui.add(
+                    egui::Label::new(
+                        RichText::new("It is also added to your library. Nothing is sent to the charger yet: that happens with Send or Start.")
+                            .size(12.5)
+                            .color(Color32::GRAY),
+                    )
+                    .wrap(),
+                );
+            }
             ui.add_space(8.0);
             ui.horizontal(|ui| {
-                if ui.add(egui::Button::new(RichText::new("Add to library").color(Color32::WHITE)).fill(Color32::from_rgb(40, 150, 80))).clicked() {
+                if ui.add(egui::Button::new(RichText::new(ok.as_str()).color(Color32::WHITE)).fill(Color32::from_rgb(40, 150, 80))).clicked() {
                     go = true;
                 }
                 if ui.button("Cancel").clicked() {
@@ -542,19 +577,43 @@ impl App {
         if go || cancel {
             self.db.add = None;
         }
-        if go {
-            let name = self.lib.unique_name(&format!("{} {} – {}", c.brand, c.model, p.name));
-            self.lib.programs.push(Saved {
-                name,
-                note: p.note.clone(),
-                program: p.program.clone(),
-                origin: Some(Origin { cell: c.slug.clone(), by: p.by.clone(), checked: false }),
-                photos: Vec::new(),
-            });
+        if !go {
+            return;
+        }
+        if add_to_library(&mut self.lib, &c, &p).1 {
             self.save_lib(ctx);
-            self.say(ctx, "Added to the library – marked unchecked until you mark it as checked");
+            if slot.is_none() {
+                self.say(ctx, "Added to the library – marked unchecked until you mark it as checked");
+            }
+        }
+        if let Some(s) = slot {
+            if self.put_in_slot(ctx, s, p.program.clone()) {
+                self.say(ctx, format!("In slot {} now, not sent yet – compare it with the label on your cell, then press ‘Send’ or ‘Start’", s + 1));
+            }
         }
     }
+}
+
+/// The library program with exactly these settings, if there is one.
+fn in_library(lib: &Library, p: &crate::protocol::Program) -> Option<usize> {
+    lib.programs.iter().position(|s| s.program == *p)
+}
+
+/// Puts program `p` of cell `c` in the library (from the community database, unchecked),
+/// unless it is in it already. Its place in the library, and whether it was added.
+fn add_to_library(lib: &mut Library, c: &DbCell, p: &DbProgram) -> (usize, bool) {
+    if let Some(i) = in_library(lib, &p.program) {
+        return (i, false);
+    }
+    let name = lib.unique_name(&format!("{} {} – {}", c.brand, c.model, p.name));
+    lib.programs.push(Saved {
+        name,
+        note: p.note.clone(),
+        program: p.program.clone(),
+        origin: Some(Origin { cell: c.slug.clone(), by: p.by.clone(), checked: false }),
+        photos: Vec::new(),
+    });
+    (lib.programs.len() - 1, true)
 }
 
 #[cfg(test)]
@@ -586,5 +645,29 @@ mod tests {
         assert!(!matches(&c, &[], Some(0), None));
         // The size button is exact: AA does not show AAA.
         assert!(!matches(&cell("X", "AAA", 6), &[], None, Some("AA")));
+    }
+
+    #[test]
+    fn a_program_is_added_to_the_library_once() {
+        let c = cell("Panasonic", "AA", 6);
+        let mut prog = crate::protocol::Program::default();
+        prog.set_type(6);
+        let p = DbProgram { file: "bob--charge.json".into(), by: "bob".into(), name: "Charge".into(), note: "n".into(), program: prog.clone() };
+        let mut lib = Library { programs: vec![] };
+        assert_eq!(add_to_library(&mut lib, &c, &p), (0, true));
+        let s = &lib.programs[0];
+        assert_eq!(s.name, "Panasonic Model – Charge");
+        assert!(s.unchecked() && s.origin.as_ref().map_or(false, |o| o.cell == "x" && o.by == "bob"));
+        // The same settings again (also when they are your own program): no second copy.
+        assert_eq!(add_to_library(&mut lib, &c, &p), (0, false));
+        lib.programs[0].origin = None;
+        assert_eq!(add_to_library(&mut lib, &c, &p), (0, false));
+        assert_eq!(lib.programs.len(), 1);
+        // Other settings are another program.
+        let mut other = p.clone();
+        other.program.set_charge_current(1500);
+        assert_eq!(in_library(&lib, &other.program), None);
+        assert_eq!(add_to_library(&mut lib, &c, &other), (1, true));
+        assert_eq!(in_library(&lib, &other.program), Some(1));
     }
 }

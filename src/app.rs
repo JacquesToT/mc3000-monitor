@@ -223,6 +223,19 @@ impl App {
         let _ = self.tx.send(c);
     }
 
+    /// Sets `program` for slot `i` without sending it (as dropping one there). False, with a
+    /// message, while the slot is busy.
+    fn put_in_slot(&mut self, ctx: &egui::Context, i: usize, program: Program) -> bool {
+        let running = self.slots[i].busy || self.slots[i].status.as_ref().map_or(false, |st| st.state > 0 && st.state < 4);
+        if running {
+            self.say(ctx, format!("Slot {} is busy – stop it before changing its program", i + 1));
+            return false;
+        }
+        self.slots[i].program = Some(program);
+        self.slots[i].unsent = true;
+        true
+    }
+
     fn save_lib(&mut self, ctx: &egui::Context) {
         if let Err(e) = self.lib.save() {
             self.say(ctx, format!("Saving the library failed: {e}"));
@@ -2134,13 +2147,7 @@ impl App {
                 None
             };
             if let Some(program) = dropped {
-                let running = self.slots[i].busy
-                    || self.slots[i].status.as_ref().map_or(false, |st| st.state > 0 && st.state < 4);
-                if running {
-                    self.say(ctx, format!("Slot {} is busy – stop it before changing its program", i + 1));
-                } else {
-                    self.slots[i].program = Some(program);
-                    self.slots[i].unsent = true;
+                if self.put_in_slot(ctx, i, program) {
                     self.say(ctx, "Copied – press ‘Send’ or ‘Start’");
                 }
             }
