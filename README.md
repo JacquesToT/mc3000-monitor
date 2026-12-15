@@ -9,18 +9,18 @@ A native macOS app for the **SkyRC MC3000** universal battery charger. It shows 
 ## Features
 
 - **Live monitor**: voltage, current, capacity, temperature, power, energy, internal resistance and average voltage for each slot, with graphs. Occupied slots are highlighted.
-- **Slot detail view**: click a slot to see every step of the process (charge, rest, discharge) with duration, voltages and mAh, run statistics, the full program and large graphs.
+- **Slot detail view**: click *Details* on a slot (or its graph) to see every step of the process (charge, rest, discharge) with duration, voltages and mAh, run statistics, the full program and large graphs.
 - **Program library**: create, copy, reorder, import and export programs, and filter the list by text, battery type and mode. It covers all 10 battery types (LiIon, LiFe, LiIo4.35, NiMH, NiCd, NiZn, Eneloop, RAM, LTO, Na-ion) and all modes (Charge, Refresh, Storage / Break-in, Discharge, Cycle), using the terms from the charger's manual.
 - **Send programs to slots** and start or stop them, per slot over Bluetooth or all at once over USB.
 - **Cell detection**: shows whether a slot holds a cell and guesses its kind from the resting voltage. It warns when that doesn't match the slot's program.
 - **Drag and drop**: drag a program from the library onto a slot, or drag a slot onto another slot to copy its program. It is sent when you press Send or Start. The start button names the slots it will start and their programs.
-- **Slot colours**: a slot with a cell turns orange, green once it also has a program, and blinks red when the cell does not fit the battery type set for it.
+- **Slot labels**: in the slot list next to the programs, a slot with a cell is marked *Cell*, *Ready* once it also has a program, and *Wrong* (blinking red) when the cell does not fit the battery type set for it.
 - **Safety checks**: warns about unusual settings (such as a charge current that is too high for the cell) and asks for confirmation before sending or starting. While charging, a red bar shows temperature, voltage and charger alarms, and can stop all slots automatically.
 - **Charger settings over Bluetooth**: temperature unit, beep, backlight, screensaver, fan and lowest input voltage. Factory reset and calibration reset are also available.
 - **Firmware check**: reads the firmware version from the charger and compares it with the newest version on skyrc.com.
-- **Recognise a cell with Claude** (optional): drop a photo of a battery and Claude suggests a program. This needs your own Anthropic API key, which is stored in the macOS Keychain.
-- **Photos with a program**: add up to 5 photos of the cell to a library program (*Add photo…* in the editor). The app keeps a smaller copy without location data; the original file is left alone.
-- **Community database**: the *Community* tab shows cells and charge programs that other users shared ([mc3000-cells](https://github.com/JacquesToT/mc3000-cells)), with photos, search and filters. *Add to library* copies a program; it stays marked "from community database – unchecked" until you have compared it with the label on the cell. Nobody checks the community database: always compare before you charge.
+- **Recognise a cell with Claude** (optional): click *Recognise a cell with Claude…* below the program list, or drop photos on the app. Add up to 5 photos of one cell (from different sides when the label goes round it); Claude reads them together and suggests a program. *Create program for this cell* adds it to your library with those photos. This needs your own Anthropic API key, which is stored in the macOS Keychain.
+- **Photos with a program**: add up to 5 photos of the cell to a library program (*+ Add* under *Photos* in the editor). The app keeps a smaller copy without location data; the original file is left alone.
+- **Community database**: the *Community* tab shows cells and charge programs that other users shared ([mc3000-cells](https://github.com/JacquesToT/mc3000-cells)), with photos, search and filters. *Add to my library* copies a program; it stays marked "from community database – unchecked" until you have compared it with the label on the cell. Nobody checks the community database: always compare before you charge.
 - **Share to the community database**: right-click a program and choose *Share to community database…*. Sign in with GitHub, describe the cell and add 1 to 5 photos of it (made smaller and saved without location data); the program's own photos are already filled in. The app sends it as a pull request; an automatic check adds it or shows why not. Your own cells and programs can be edited or deleted from the Community tab.
 - **Export** readings as CSV.
 

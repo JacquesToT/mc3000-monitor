@@ -1,4 +1,4 @@
-use crate::claude::{self, CellReading};
+use crate::claude;
 use crate::library::{AppSettings, Library, Saved};
 use crate::protocol::{self, ChargerSettings, Program, Status, CYCLE_MODES, MODE_CYCLE, TYPE_NAMES};
 use crate::safety::{self, SafetySettings, Warning, WarningKind};
@@ -9,6 +9,7 @@ use std::sync::mpsc::{channel, Receiver, Sender};
 
 mod dbtab;
 mod libphoto;
+mod recognise;
 mod share;
 
 // Palette ("Grafiet"): every colour of the app comes from here.
@@ -112,10 +113,6 @@ impl Default for Slot {
     }
 }
 
-enum PhotoMsg {
-    Done(Result<CellReading, String>),
-}
-
 pub struct App {
     tab: Tab,
     tx: Sender<Cmd>,
@@ -143,11 +140,7 @@ pub struct App {
     api_key: String,
     key_saved: bool,
     model: String,
-    photo: Option<PathBuf>,
-    photo_busy: bool,
-    photo_rx: Option<Receiver<PhotoMsg>>,
-    reading: Option<CellReading>,
-    photo_error: Option<String>,
+    rec: recognise::Recognise,
     // Charger settings (Bluetooth)
     settings: Option<ChargerSettings>,
     settings_edit: ChargerSettings,
@@ -237,11 +230,7 @@ impl App {
             key_saved: key.is_some(),
             api_key: key.unwrap_or_default(),
             model: claude::DEFAULT_MODEL.to_string(),
-            photo: None,
-            photo_busy: false,
-            photo_rx: None,
-            reading: None,
-            photo_error: None,
+            rec: Default::default(),
             settings: None,
             settings_edit: ChargerSettings::default(),
             version: None,
@@ -377,19 +366,6 @@ impl App {
                         self.fw_error = None;
                     }
                     Err(e) => self.fw_error = Some(e),
-                }
-            }
-        }
-        if let Some(rx) = &self.photo_rx {
-            if let Ok(PhotoMsg::Done(r)) = rx.try_recv() {
-                self.photo_busy = false;
-                self.photo_rx = None;
-                match r {
-                    Ok(reading) => {
-                        self.reading = Some(reading);
-                        self.photo_error = None;
-                    }
-                    Err(e) => self.photo_error = Some(e),
                 }
             }
         }
@@ -1454,7 +1430,9 @@ impl App {
         let avail = ui.available_size();
         let gap = ui.spacing().item_spacing;
         // Four slots side by side, like the charger itself; the start button below them.
-        let start_h = 30.0 + 19.0 * self.start_lines().len().max(1) as f32;
+        // While running the button is one line ("Stop all slots").
+        let lines = if self.running { 1 } else { self.start_lines().len().max(1) };
+        let start_h = 30.0 + 19.0 * lines as f32;
         let w = ((avail.x - gap.x * 3.0) / 4.0).floor();
         let h = (avail.y - start_h - 12.0 - gap.y).floor();
         ui.horizontal(|ui| {
@@ -1727,7 +1705,7 @@ impl App {
                 }
                 ui.add_space(8.0);
 
-                // Below the list: the hint and the cell reader (its result can be long: it scrolls).
+                // Below the list: the hint and the button for the cell reader (a window).
                 egui::TopBottomPanel::bottom("lib_bottom")
                     .show_separator_line(false)
                     .frame(egui::Frame::NONE)
@@ -1735,9 +1713,10 @@ impl App {
                         ui.add_space(6.0);
                         ui.label(RichText::new("Right-click a program for more options").size(12.0).color(MUTED));
                         ui.add_space(8.0);
-                        egui::ScrollArea::vertical().id_salt("photo").max_height(300.0).min_scrolled_height(300.0).show(ui, |ui| {
-                            card(ui, |ui| self.photo_panel(ui));
-                        });
+                        let b = egui::Button::new(RichText::new("Recognise a cell with Claude…").font(medium(14.0))).min_size(Vec2::new(ui.available_width(), 40.0));
+                        if ui.add(b).on_hover_text("Claude reads the label on photos of a cell and suggests a program for it").clicked() {
+                            self.rec_open();
+                        }
                     });
 
                 let words: Vec<String> = self.lib_filter.split_whitespace().map(|w| w.to_lowercase()).collect();
@@ -1899,111 +1878,6 @@ impl App {
             Ok(_) => self.say(ctx, "Programs exported"),
             Err(e) => self.say(ctx, format!("Export failed: {e}")),
         }
-    }
-
-    fn photo_panel(&mut self, ui: &mut egui::Ui) {
-        ui.label(RichText::new("📷 Recognise a cell with Claude").font(semibold(14.0)));
-        if !self.key_saved {
-            ui.label(RichText::new("Enter your Anthropic API key once:").small());
-            ui.add(egui::TextEdit::singleline(&mut self.api_key).password(true).hint_text("sk-ant-…").desired_width(f32::INFINITY));
-            if ui.button("Save key in Keychain").clicked() {
-                match claude::save_key(&self.api_key) {
-                    Ok(_) => self.key_saved = !self.api_key.trim().is_empty(),
-                    Err(e) => self.photo_error = Some(format!("Saving failed: {e}")),
-                }
-            }
-            return;
-        }
-        let hovering = ui.ctx().input(|i| !i.raw.hovered_files.is_empty());
-        let drop = egui::Frame::NONE
-            .fill(if hovering { CHIP_ON } else { FIELD })
-            .corner_radius(8.0)
-            .inner_margin(8.0)
-            .show(ui, |ui| {
-                ui.set_min_width(ui.available_width());
-                ui.vertical_centered(|ui| {
-                    match &self.photo {
-                        Some(p) => ui.label(p.file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_default()),
-                        None => ui.label("Drop a photo of the cell here"),
-                    };
-                    if ui.button("Choose photo…").clicked() {
-                        if let Some(p) = rfd::FileDialog::new()
-                            .add_filter("Photo", &["jpg", "jpeg", "png", "heic", "heif"])
-                            .pick_file()
-                        {
-                            self.photo = Some(p);
-                            self.reading = None;
-                        }
-                    }
-                });
-            });
-        let _ = drop;
-        ui.horizontal(|ui| {
-            let can = self.photo.is_some() && !self.photo_busy;
-            if ui.add_enabled(can, egui::Button::new("Read label")).clicked() {
-                self.read_photo(ui.ctx());
-            }
-            if self.photo_busy {
-                ui.spinner();
-                ui.label("Claude is looking…");
-            }
-        });
-        if let Some(e) = &self.photo_error {
-            ui.colored_label(C_TEMP, e);
-        }
-        if let Some(r) = self.reading.clone() {
-            ui.label(RichText::new(format!(
-                "{} · {} · {} mAh{}",
-                if r.brand_model.is_empty() { "unknown" } else { &r.brand_model },
-                r.chemistry,
-                r.capacity_mah.map(|c| c.to_string()).unwrap_or("?".into()),
-                r.nominal_voltage.map(|v| format!(" · {v:.2} V")).unwrap_or_default()
-            )).strong());
-            if !r.notes.is_empty() {
-                ui.label(RichText::new(format!("{} (confidence: {})", r.notes, r.confidence)).small());
-            }
-            if ui.button("Create program for this cell").clicked() {
-                let prog = r.to_program(&Program::default());
-                let base = if r.brand_model.is_empty() { "Cell from photo".to_string() } else { r.brand_model.clone() };
-                let name = self.lib.unique_name(&base);
-                self.lib.programs.push(Saved { name, note: r.notes.clone(), program: prog, origin: None, photos: Vec::new() });
-                let i = self.lib.programs.len() - 1;
-                self.selected = Some(i);
-                let ctx = ui.ctx().clone();
-                self.save_lib(&ctx);
-                // The photo Claude read becomes the program's first photo (as a copy).
-                if let Some(p) = self.photo.clone() {
-                    self.lib_photo_add(&ctx, i, vec![p], true);
-                }
-                self.say(&ctx, "Program created – check the values");
-            }
-        }
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("Model").small());
-            let w = (ui.available_width() - 112.0).max(60.0);
-            ui.add(egui::TextEdit::singleline(&mut self.model).desired_width(w).font(egui::TextStyle::Small));
-            if ui.small_button("Forget key").clicked() {
-                let _ = claude::save_key("");
-                self.api_key.clear();
-                self.key_saved = false;
-            }
-        });
-    }
-
-    fn read_photo(&mut self, ctx: &egui::Context) {
-        let Some(path) = self.photo.clone() else { return };
-        let key = self.api_key.clone();
-        let model = self.model.trim().to_string();
-        let (tx, rx) = channel();
-        self.photo_rx = Some(rx);
-        self.photo_busy = true;
-        self.photo_error = None;
-        let ctx = ctx.clone();
-        std::thread::spawn(move || {
-            let r = claude::read_cell(&path, &key, &model);
-            let _ = tx.send(PhotoMsg::Done(r));
-            ctx.request_repaint();
-        });
     }
 
     /// The middle of the Programs tab: the chosen program with its settings and photos, and
@@ -3568,15 +3442,13 @@ impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.handle_events(ctx);
 
-        // Dropped photos: for the share window when it takes photos, else for Claude.
+        // Dropped photos: for the Claude window when it is open, else for the share window when
+        // it takes photos, else for Claude (the window opens with them).
         let dropped: Vec<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().filter_map(|f| f.path.clone()).collect());
-        if !dropped.is_empty() && self.share_wants_photos() {
+        if !dropped.is_empty() && !self.rec_is_open() && self.share_wants_photos() {
             self.share_add_photos(ctx, dropped);
-        } else if let Some(p) = dropped.into_iter().next() {
-            self.photo = Some(p);
-            self.reading = None;
-            self.photo_error = None;
-            self.tab = Tab::Programs;
+        } else if !dropped.is_empty() {
+            self.rec_add_photos(ctx, dropped);
         }
 
         self.db_poll(ctx);
@@ -3586,6 +3458,7 @@ impl eframe::App for App {
         }
         self.share_poll(ctx);
         self.lib_photos_poll(ctx);
+        self.rec_poll(ctx);
 
         self.top_bar(ctx);
         self.alarm_bar(ctx);
@@ -3638,6 +3511,8 @@ impl eframe::App for App {
         self.db_windows(ctx);
         self.share_window(ctx);
         self.lib_photo_window(ctx);
+        self.rec_window(ctx);
+        self.rec_photo_window(ctx);
 
         // --screenshot <file>: draw ~120 frames, save the picture, quit.
         if let Some(path) = self.shot_path.clone() {

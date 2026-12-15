@@ -18,7 +18,6 @@ enum Msg {
 
 /// Where a new photo goes in the program's list.
 enum Place {
-    First,
     Last,
     /// In the place of this photo.
     Instead(String),
@@ -62,7 +61,7 @@ fn load(name: &str, big: bool) -> Result<egui::ColorImage, String> {
 }
 
 /// The part of a picture of `size` that fills a tile of `tile` (cut equally at both sides).
-fn cover_uv(size: Vec2, tile: Vec2) -> egui::Rect {
+pub(super) fn cover_uv(size: Vec2, tile: Vec2) -> egui::Rect {
     let (pic, room) = (size.x / size.y.max(1.0), tile.x / tile.y);
     if pic > room {
         let w = room / pic;
@@ -105,13 +104,26 @@ impl App {
         });
     }
 
-    /// Adds photos to library program `i` (`first`: in front), up to `MAX_PHOTOS`.
-    pub(super) fn lib_photo_add(&mut self, ctx: &egui::Context, i: usize, paths: Vec<PathBuf>, first: bool) {
+    /// Adds photos to the end of library program `i`, in the order given, up to `MAX_PHOTOS`.
+    pub(super) fn lib_photo_add(&mut self, ctx: &egui::Context, i: usize, paths: Vec<PathBuf>) {
         let Some(s) = self.lib.programs.get(i) else { return };
         let room = MAX_PHOTOS.saturating_sub(s.photos.len() + self.libphoto.adding);
-        for path in paths.into_iter().take(room) {
-            self.lib_photo_spawn(ctx, i, path, if first { Place::First } else { Place::Last });
+        let paths: Vec<PathBuf> = paths.into_iter().take(room).collect();
+        if paths.is_empty() {
+            return;
         }
+        let prog = s.name.clone();
+        self.libphoto.adding += paths.len();
+        self.libphoto.error = None;
+        let (tx, ctx) = (self.libphoto.tx.clone(), ctx.clone());
+        // One thread for all of them, so they arrive (and are added) in this order.
+        std::thread::spawn(move || {
+            for path in paths {
+                let r = add(&path, &library::photo_dir());
+                let _ = tx.send(Msg::Added { idx: i, prog: prog.clone(), place: Place::Last, r });
+                ctx.request_repaint();
+            }
+        });
     }
 
     pub(super) fn lib_photos_poll(&mut self, ctx: &egui::Context) {
@@ -161,7 +173,6 @@ impl App {
                     };
                     if !replaced {
                         match i.and_then(|i| self.lib.programs.get_mut(i)).filter(|s| s.photos.len() < MAX_PHOTOS) {
-                            Some(s) if matches!(place, Place::First) => s.photos.insert(0, name),
                             Some(s) => s.photos.push(name),
                             None => {
                                 let _ = std::fs::remove_file(dir.join(&name));
@@ -286,7 +297,7 @@ impl App {
         }
         if choose {
             if let Some(paths) = rfd::FileDialog::new().add_filter("Photo", &PHOTO_EXT).pick_files() {
-                self.lib_photo_add(&ctx, i, paths, false);
+                self.lib_photo_add(&ctx, i, paths);
             }
         }
     }

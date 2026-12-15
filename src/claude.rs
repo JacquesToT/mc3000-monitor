@@ -1,4 +1,4 @@
-//! Read a battery cell's label from a photo with the Claude API and suggest a program.
+//! Read a battery cell's label from photos with the Claude API and suggest a program.
 
 use crate::protocol::{Program, TYPE_NAMES};
 use base64::Engine;
@@ -100,9 +100,19 @@ impl CellReading {
     }
 }
 
-const PROMPT: &str = r#"This photo shows a rechargeable battery cell that will be put in a SkyRC MC3000 charger.
+/// The start of the prompt for one photo.
+const PROMPT_ONE: &str = "This photo shows a rechargeable battery cell that will be put in a SkyRC MC3000 charger.
 Read the label (brand, model, chemistry, capacity, voltage, any printed charge/discharge data).
-Then suggest safe charger settings for it. Supported chemistries are exactly:
+";
+
+/// The start of the prompt for several photos of one cell.
+const PROMPT_MANY: &str = "These photos all show the same rechargeable battery cell, from different sides, that will be put in a SkyRC MC3000 charger.
+Read the label (brand, model, chemistry, capacity, voltage, any printed charge/discharge data) from all photos together and combine what they show into one answer.
+If the photos contradict each other or seem to show different cells, say so in notes and set confidence to \"low\".
+";
+
+/// The rest of the prompt: the settings and the answer format.
+const PROMPT_RULES: &str = r#"Then suggest safe charger settings for it. Supported chemistries are exactly:
 LiIon, LiFe, LiHV, NiMH, NiCd, NiZn, Eneloop, RAM, LTO.
 Rules: charge current between 50 and 3000 mA and normally 0.5C unless
 the label states a standard charge current; discharge current between 50 and 1000 mA, normally 0.2C;
@@ -156,20 +166,42 @@ fn photo_jpeg(path: &Path) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
-pub fn read_cell(path: &Path, key: &str, model: &str) -> Result<CellReading, String> {
-    let jpg = photo_jpeg(path)?;
-    let data = base64::engine::general_purpose::STANDARD.encode(jpg);
-    let body = serde_json::json!({
+/// The prompt for `n` photos of one cell.
+fn prompt(n: usize) -> String {
+    format!("{}{PROMPT_RULES}", if n > 1 { PROMPT_MANY } else { PROMPT_ONE })
+}
+
+/// The Messages API request: one image block per photo (JPEG), then the prompt, in one message.
+fn request_body(jpegs: &[Vec<u8>], model: &str) -> serde_json::Value {
+    let mut content: Vec<serde_json::Value> = jpegs
+        .iter()
+        .map(|j| {
+            let data = base64::engine::general_purpose::STANDARD.encode(j);
+            serde_json::json!({"type": "image", "source": {"type": "base64", "media_type": "image/jpeg", "data": data}})
+        })
+        .collect();
+    content.push(serde_json::json!({"type": "text", "text": prompt(jpegs.len())}));
+    serde_json::json!({
         "model": model,
         "max_tokens": 1024,
-        "messages": [{
-            "role": "user",
-            "content": [
-                {"type": "image", "source": {"type": "base64", "media_type": "image/jpeg", "data": data}},
-                {"type": "text", "text": PROMPT}
-            ]
-        }]
-    });
+        "messages": [{"role": "user", "content": content}]
+    })
+}
+
+/// Reads the label of one cell from `paths` (photos of that cell), all in one request.
+pub fn read_cell(paths: &[PathBuf], key: &str, model: &str) -> Result<CellReading, String> {
+    let mut jpegs = Vec::new();
+    for (k, path) in paths.iter().enumerate() {
+        match photo_jpeg(path) {
+            Ok(j) => jpegs.push(j),
+            Err(e) if paths.len() > 1 => return Err(format!("Photo {}: {e}", k + 1)),
+            Err(e) => return Err(e),
+        }
+    }
+    if jpegs.is_empty() {
+        return Err("Add a photo of the cell first".into());
+    }
+    let body = request_body(&jpegs, model);
     let resp = ureq::post("https://api.anthropic.com/v1/messages")
         .set("x-api-key", key)
         .set("anthropic-version", "2023-06-01")
@@ -220,5 +252,58 @@ mod tests {
         assert_eq!(p.capacity, 2500);
         assert_eq!(p.charge_current, 3000); // manual: 0.05-3.00 A
         assert_eq!(p.charge_end_v, 1650);
+    }
+
+    fn image_block(j: &[u8]) -> serde_json::Value {
+        let data = base64::engine::general_purpose::STANDARD.encode(j);
+        serde_json::json!({"type": "image", "source": {"type": "base64", "media_type": "image/jpeg", "data": data}})
+    }
+
+    #[test]
+    fn one_photo_request_is_as_before() {
+        // The prompt and the request of the version that took one photo.
+        const OLD_PROMPT: &str = r#"This photo shows a rechargeable battery cell that will be put in a SkyRC MC3000 charger.
+Read the label (brand, model, chemistry, capacity, voltage, any printed charge/discharge data).
+Then suggest safe charger settings for it. Supported chemistries are exactly:
+LiIon, LiFe, LiHV, NiMH, NiCd, NiZn, Eneloop, RAM, LTO.
+Rules: charge current between 50 and 3000 mA and normally 0.5C unless
+the label states a standard charge current; discharge current between 50 and 1000 mA, normally 0.2C;
+use the label's charge cut-off and discharge cut-off voltages when printed, otherwise leave them null.
+Answer with ONLY one JSON object, no other text:
+{"brand_model": string, "chemistry": one of the supported names, "capacity_mah": integer or null,
+ "nominal_voltage": number or null, "charge_current_ma": integer or null,
+ "discharge_current_ma": integer or null, "charge_end_voltage_mv": integer or null,
+ "discharge_end_voltage_mv": integer or null,
+ "notes": short English sentence about what you read and anything uncertain,
+ "confidence": "high" | "medium" | "low"}"#;
+        let jpg = vec![0xff, 0xd8, 0xff, 1, 2, 3];
+        let old = serde_json::json!({
+            "model": "m",
+            "max_tokens": 1024,
+            "messages": [{
+                "role": "user",
+                "content": [image_block(&jpg), {"type": "text", "text": OLD_PROMPT}]
+            }]
+        });
+        assert_eq!(request_body(&[jpg], "m"), old);
+    }
+
+    #[test]
+    fn three_photos_go_in_one_message() {
+        let jpegs = vec![vec![1u8, 1], vec![2u8, 2], vec![3u8, 3]];
+        let body = request_body(&jpegs, "m");
+        let msgs = body["messages"].as_array().unwrap();
+        assert_eq!(msgs.len(), 1);
+        let content = msgs[0]["content"].as_array().unwrap();
+        assert_eq!(content.len(), 4);
+        for (k, j) in jpegs.iter().enumerate() {
+            assert_eq!(content[k], image_block(j)); // in the order given
+        }
+        assert_eq!(content[3]["type"], "text");
+        let text = content[3]["text"].as_str().unwrap();
+        assert!(text.contains("same rechargeable battery cell"));
+        assert!(text.contains("from all photos together"));
+        assert!(text.contains("different cells") && text.contains("\"low\""));
+        assert!(text.ends_with(PROMPT_RULES)); // the same answer format
     }
 }
