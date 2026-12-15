@@ -19,15 +19,16 @@ A native macOS app for the **SkyRC MC3000** universal battery charger. It shows 
 - **Charger settings over Bluetooth**: temperature unit, beep, backlight, screensaver, fan and lowest input voltage. Factory reset and calibration reset are also available.
 - **Firmware check**: reads the firmware version from the charger and compares it with the newest version on skyrc.com.
 - **Recognise a cell with Claude** (optional): drop a photo of a battery and Claude suggests a program. This needs your own Anthropic API key, which is stored in the macOS Keychain.
-- **Open cell database**: the *Database* tab shows cells and charge programs that other users shared ([mc3000-cells](https://github.com/JacquesToT/mc3000-cells)), with photos, search and filters. *Add to library* copies a program; it stays marked "from database – unchecked" until you have compared it with the label on the cell. Nobody checks the database: always compare before you charge.
-- **Share to the cell database**: right-click a program and choose *Share to database…*. Sign in with GitHub, describe the cell and add 1 to 5 photos of it (made smaller and saved without location data). The app sends it as a pull request; an automatic check adds it or shows why not. Your own cells and programs can be edited or deleted from the Database tab.
+- **Photos with a program**: add up to 5 photos of the cell to a library program (*Add photo…* in the editor). The app keeps a smaller copy without location data; the original file is left alone.
+- **Community database**: the *Community* tab shows cells and charge programs that other users shared ([mc3000-cells](https://github.com/JacquesToT/mc3000-cells)), with photos, search and filters. *Add to library* copies a program; it stays marked "from community database – unchecked" until you have compared it with the label on the cell. Nobody checks the community database: always compare before you charge.
+- **Share to the community database**: right-click a program and choose *Share to community database…*. Sign in with GitHub, describe the cell and add 1 to 5 photos of it (made smaller and saved without location data); the program's own photos are already filled in. The app sends it as a pull request; an automatic check adds it or shows why not. Your own cells and programs can be edited or deleted from the Community tab.
 - **Export** readings as CSV.
 
 | Slot detail | Programs | Charger |
 |---|---|---|
 | ![Slot detail](docs/screenshots/slot-detail.png) | ![Programs](docs/screenshots/programs.png) | ![Charger](docs/screenshots/charger.png) |
 
-![Database](docs/screenshots/database.png)
+![Community database](docs/screenshots/database.png)
 
 ## Install
 
@@ -70,8 +71,8 @@ scripts/package-macos.sh                   # makes dist/MC3000 Monitor.app and a
 |---|---|
 | `--programs`, `--charger` | Open on that tab |
 | `--slot <1-4>` | Open the detail view of a slot |
-| `--database` | Open on the *Database* tab |
-| `--share` | Open the *Share to database* window for the selected program |
+| `--database` | Open on the *Community* tab |
+| `--share` | Open the *Share to the community database* window for the selected program |
 | `--bluetooth` | Start with Bluetooth on |
 | `--screenshot <file.png>` | Draw one frame, save it and quit |
 | `--icon <file.png>`, `--icns <file.icns>` | Write the app icon |

@@ -8,6 +8,7 @@ use std::path::PathBuf;
 use std::sync::mpsc::{channel, Receiver, Sender};
 
 mod dbtab;
+mod libphoto;
 mod share;
 
 const ACCENT: Color32 = Color32::from_rgb(255, 140, 40);
@@ -97,6 +98,7 @@ pub struct App {
     db: dbtab::DbState,
     /// GitHub sign-in and the share / edit / delete window for the cell database.
     share: share::ShareState,
+    libphoto: libphoto::LibPhotos,
     log: Vec<String>,
     toast: Option<(String, f64)>,
     show_log: bool,
@@ -182,6 +184,7 @@ impl App {
             lib_filter: String::new(),
             db: Default::default(),
             share: Default::default(),
+            libphoto: Default::default(),
             log: Vec::new(),
             toast: None,
             show_log: false,
@@ -597,7 +600,7 @@ impl App {
                 None => format!("Slot {}  (program not known)", i + 1),
             };
             let notes = match this.slot_unchecked(i) {
-                Some(_) => vec!["This program comes from the database and you have not marked it as checked. Compare it with the label on the cell.".to_string()],
+                Some(_) => vec!["This program comes from the community database and you have not marked it as checked. Compare it with the label on the cell.".to_string()],
                 None => Vec::new(),
             };
             (text, this.slot_warnings(i), notes)
@@ -679,7 +682,7 @@ impl App {
             Confirm::Send { slots } => self.do_send(&slots),
             Confirm::Delete(i) => {
                 if i < self.lib.programs.len() {
-                    self.lib.programs.remove(i);
+                    self.lib_delete(i);
                     self.selected = if self.lib.programs.is_empty() { None } else { Some(i.min(self.lib.programs.len() - 1)) };
                     self.save_lib(ctx);
                 }
@@ -740,7 +743,7 @@ impl App {
                         self.send(Cmd::Bluetooth(self.bt_on));
                     }
                     ui.add_space(24.0);
-                    for (t, name) in [(Tab::Monitor, "Monitor"), (Tab::Programs, "Programs"), (Tab::Database, "Database"), (Tab::Charger, "Charger")] {
+                    for (t, name) in [(Tab::Monitor, "Monitor"), (Tab::Programs, "Programs"), (Tab::Database, "Community"), (Tab::Charger, "Charger")] {
                         let sel = self.tab == t;
                         let b = egui::Button::new(RichText::new(name).size(15.0))
                             .fill(if sel { ACCENT.linear_multiply(0.35) } else { Color32::TRANSPARENT })
@@ -1521,7 +1524,7 @@ impl App {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui.add(egui::Button::new(RichText::new("+ New").strong()).min_size(Vec2::new(70.0, 26.0))).clicked() {
                             let name = self.lib.unique_name("New program");
-                            self.lib.programs.push(Saved { name, note: String::new(), program: Program::default(), origin: None });
+                            self.lib.programs.push(Saved { name, note: String::new(), program: Program::default(), origin: None, photos: Vec::new() });
                             self.selected = Some(self.lib.programs.len() - 1);
                             self.save_lib(ctx);
                         }
@@ -1634,8 +1637,8 @@ impl App {
                                     }
                                     ui.separator();
                                     let share = ui
-                                        .add_enabled(!self.lib.programs[i].unchecked(), egui::Button::new("Share to database…"))
-                                        .on_hover_text("Share this program and its cell with the open cell database")
+                                        .add_enabled(!self.lib.programs[i].unchecked(), egui::Button::new("Share to community database…"))
+                                        .on_hover_text("Share this program and its cell with the community database")
                                         .on_disabled_hover_text("Mark it as checked first");
                                     if share.clicked() {
                                         action = Some(LibAction::Share(i));
@@ -1720,6 +1723,8 @@ impl App {
                     p.program.clamp();
                     self.lib.programs.push(p);
                 }
+                // Photos are not exported; a reference to a file that is not here is dropped.
+                self.lib.prune_photos(&crate::library::photo_dir());
                 self.save_lib(ctx);
                 self.say(ctx, format!("{n} programs imported"));
             }
@@ -1735,7 +1740,7 @@ impl App {
         else {
             return;
         };
-        let r = serde_json::to_string_pretty(&self.lib).map_err(|e| e.to_string()).and_then(|s| std::fs::write(path, s).map_err(|e| e.to_string()));
+        let r = serde_json::to_string_pretty(&self.lib.for_export()).map_err(|e| e.to_string()).and_then(|s| std::fs::write(path, s).map_err(|e| e.to_string()));
         match r {
             Ok(_) => self.say(ctx, "Programs exported"),
             Err(e) => self.say(ctx, format!("Export failed: {e}")),
@@ -1805,10 +1810,15 @@ impl App {
                 let prog = r.to_program(&Program::default());
                 let base = if r.brand_model.is_empty() { "Cell from photo".to_string() } else { r.brand_model.clone() };
                 let name = self.lib.unique_name(&base);
-                self.lib.programs.push(Saved { name, note: r.notes.clone(), program: prog, origin: None });
-                self.selected = Some(self.lib.programs.len() - 1);
+                self.lib.programs.push(Saved { name, note: r.notes.clone(), program: prog, origin: None, photos: Vec::new() });
+                let i = self.lib.programs.len() - 1;
+                self.selected = Some(i);
                 let ctx = ui.ctx().clone();
                 self.save_lib(&ctx);
+                // The photo Claude read becomes the program's first photo (as a copy).
+                if let Some(p) = self.photo.clone() {
+                    self.lib_photo_add(&ctx, i, vec![p], true);
+                }
                 self.say(&ctx, "Program created – check the values");
             }
         }
@@ -1855,9 +1865,11 @@ impl App {
                             self.save_lib(&ctx);
                         }
                         ui.add_space(8.0);
+                        self.lib_photos_ui(ui, i);
+                        ui.add_space(8.0);
                         let share = ui
-                            .add_enabled(!self.lib.programs[i].unchecked(), egui::Button::new("Share to database…"))
-                            .on_hover_text("Share this program and its cell with the open cell database")
+                            .add_enabled(!self.lib.programs[i].unchecked(), egui::Button::new("Share to community database…"))
+                            .on_hover_text("Share this program and its cell with the community database")
                             .on_disabled_hover_text("Mark it as checked first");
                         if share.clicked() {
                             self.share_open(&ctx, i);
@@ -2061,7 +2073,7 @@ impl App {
                     if self.slot_unchecked(i).is_some() {
                         ui.horizontal(|ui| {
                             ui.add_space(26.0);
-                            ui.label(RichText::new("⚠ from database – unchecked").size(12.5).color(WARN))
+                            ui.label(RichText::new("⚠ from community database – unchecked").size(12.5).color(WARN))
                                 .on_hover_text("Compare this program with the label on the cell, then mark it as checked in the Programs tab.");
                         });
                     }
@@ -2093,7 +2105,7 @@ impl App {
                         if !in_lib && ui.button("Save to library").clicked() {
                             let p = self.slots[i].program.clone().unwrap();
                             let name = self.lib.unique_name(&format!("Slot {} – {}", i + 1, p.summary()));
-                            self.lib.programs.push(Saved { name, note: String::new(), program: p, origin: None });
+                            self.lib.programs.push(Saved { name, note: String::new(), program: p, origin: None, photos: Vec::new() });
                             self.selected = Some(self.lib.programs.len() - 1);
                             self.save_lib(ctx);
                         }
@@ -2287,7 +2299,7 @@ fn library_row(ui: &mut egui::Ui, s: &Saved, selected: bool) -> egui::Response {
     if unchecked {
         // On the orange of a selected row the warning orange is hard to read; white is (about 5:1).
         let warn = if selected { Color32::WHITE } else { WARN };
-        painter.text(Pos2::new(x, rect.bottom() - 5.0), egui::Align2::LEFT_BOTTOM, "⚠ from database – unchecked", egui::FontId::proportional(11.0), warn);
+        painter.text(Pos2::new(x, rect.bottom() - 5.0), egui::Align2::LEFT_BOTTOM, "⚠ from community database – unchecked", egui::FontId::proportional(11.0), warn);
     }
     r
 }
@@ -2309,10 +2321,10 @@ fn program_editor(ui: &mut egui::Ui, saved: &mut Saved, safety: &SafetySettings)
     };
     if let Some(o) = saved.origin.as_mut() {
         if o.checked {
-            ui.label(RichText::new(format!("from database (cell {}, shared by {}) – checked", o.cell, o.by)).small().color(Color32::GRAY));
+            ui.label(RichText::new(format!("from community database (cell {}, shared by {}) – checked", o.cell, o.by)).small().color(Color32::GRAY));
         } else {
             ui.horizontal(|ui| {
-                ui.label(RichText::new("⚠ from database – unchecked").color(WARN).strong());
+                ui.label(RichText::new("⚠ from community database – unchecked").color(WARN).strong());
                 if ui.button("Mark as checked").clicked() {
                     o.checked = true;
                     commit = true;
@@ -2782,6 +2794,7 @@ impl eframe::App for App {
             self.share_check(ctx);
         }
         self.share_poll(ctx);
+        self.lib_photos_poll(ctx);
 
         self.top_bar(ctx);
         self.alarm_bar(ctx);
@@ -2822,6 +2835,7 @@ impl eframe::App for App {
         self.confirm_window(ctx);
         self.db_windows(ctx);
         self.share_window(ctx);
+        self.lib_photo_window(ctx);
 
         // --screenshot <file>: draw ~120 frames, save the picture, quit.
         if let Some(path) = self.shot_path.clone() {

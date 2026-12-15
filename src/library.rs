@@ -3,7 +3,7 @@
 use crate::protocol::{Program, MODE_CYCLE, MODE_STORAGE};
 use crate::safety::SafetySettings;
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Saved {
@@ -14,6 +14,9 @@ pub struct Saved {
     /// Set when the program came from the open cell database.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub origin: Option<Origin>,
+    /// Photos of the cell: file names in `photo_dir()`. A copy of a program shares them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub photos: Vec<String>,
 }
 
 /// Where a program from the cell database came from, and whether the person has checked it.
@@ -49,6 +52,47 @@ pub fn data_dir() -> PathBuf {
 
 fn file() -> PathBuf {
     data_dir().join("programs.json")
+}
+
+/// Most photos a library program keeps.
+pub const MAX_PHOTOS: usize = 5;
+
+/// Where the photos of library programs are kept: copies made by the app, the originals are
+/// left alone.
+pub fn photo_dir() -> PathBuf {
+    data_dir().join("photos")
+}
+
+/// A photo file name as the app makes them: no folders, nothing hidden.
+pub fn photo_name_ok(n: &str) -> bool {
+    n.len() <= 64 && n.ends_with(".jpg") && !n.starts_with('.') && n.chars().all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c))
+}
+
+/// Keeps `jpeg` in `dir` under a new name and returns that name.
+pub fn store_photo(dir: &Path, jpeg: &[u8]) -> Result<String, String> {
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static N: AtomicU64 = AtomicU64::new(0);
+    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    for _ in 0..100 {
+        let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+        let name = format!("{t:x}-{:x}-{:x}.jpg", std::process::id(), N.fetch_add(1, Ordering::Relaxed));
+        let path = dir.join(&name);
+        match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
+            Ok(mut f) => {
+                return match f.write_all(jpeg) {
+                    Ok(()) => Ok(name),
+                    Err(e) => {
+                        let _ = std::fs::remove_file(&path);
+                        Err(e.to_string())
+                    }
+                };
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+    Err("No free file name for the photo".into())
 }
 
 /// App settings, stored in `settings.json`. Missing fields take their default, so older files keep working.
@@ -105,6 +149,10 @@ impl Library {
             Ok(s) => {
                 let mut lib: Library = serde_json::from_str(&s).unwrap_or_else(|_| Library::presets());
                 lib.rename_old_presets();
+                // A photo file that is gone is skipped and forgotten, never an error.
+                if lib.prune_photos(&photo_dir()) {
+                    let _ = lib.save();
+                }
                 lib
             }
             Err(_) => Library::presets(),
@@ -162,7 +210,7 @@ impl Library {
         nimh_breakin.set_charge_current(200);
         nimh_breakin.set_discharge_current(400);
 
-        let s = |name: &str, p: Program| Saved { name: name.into(), note: String::new(), program: p, origin: None };
+        let s = |name: &str, p: Program| Saved { name: name.into(), note: String::new(), program: p, origin: None, photos: Vec::new() };
         Library {
             programs: vec![
                 s("18650 LiIon charge", li),
@@ -172,6 +220,55 @@ impl Library {
                 s("NiMH AA break-in", nimh_breakin),
             ],
         }
+    }
+
+    /// Deletes the photo files in `names` that no program uses any more.
+    pub fn drop_unused(&self, dir: &Path, names: &[String]) {
+        for n in names {
+            if photo_name_ok(n) && !self.programs.iter().any(|p| p.photos.contains(n)) {
+                let _ = std::fs::remove_file(dir.join(n));
+            }
+        }
+    }
+
+    /// Forgets photos whose file is gone or whose name is not one the app makes. True when
+    /// something was forgotten.
+    pub fn prune_photos(&mut self, dir: &Path) -> bool {
+        let mut changed = false;
+        for p in &mut self.programs {
+            let n = p.photos.len();
+            p.photos.retain(|f| photo_name_ok(f) && dir.join(f).is_file());
+            changed |= p.photos.len() != n;
+        }
+        changed
+    }
+
+    /// Puts photo `new` in the place of `old` in program `i`, and deletes `old`'s file when no
+    /// program uses it any more. False when program `i` does not have `old` (any more).
+    pub fn replace_photo(&mut self, dir: &Path, i: usize, old: &str, new: &str) -> bool {
+        let Some(k) = self.programs.get(i).and_then(|p| p.photos.iter().position(|f| f == old)) else {
+            return false;
+        };
+        self.programs[i].photos[k] = new.to_string();
+        self.drop_unused(dir, &[old.to_string()]);
+        true
+    }
+
+    /// Forgets photo `name` in every program (its file is gone or unreadable) and deletes it.
+    pub fn forget_photo(&mut self, dir: &Path, name: &str) {
+        for p in &mut self.programs {
+            p.photos.retain(|f| f != name);
+        }
+        self.drop_unused(dir, &[name.to_string()]);
+    }
+
+    /// The library as it is exported: photos stay on this Mac.
+    pub fn for_export(&self) -> Library {
+        let programs = self.programs.iter().cloned().map(|mut p| {
+            p.photos.clear();
+            p
+        });
+        Library { programs: programs.collect() }
     }
 
     pub fn unique_name(&self, base: &str) -> String {
@@ -196,11 +293,12 @@ mod tests {
         assert_eq!(lib.programs.len(), 1);
         assert!(lib.programs[0].origin.is_none());
         assert!(!lib.programs[0].unchecked());
+        assert!(lib.programs[0].photos.is_empty());
     }
 
     #[test]
     fn origin_round_trips_and_is_left_out_when_absent() {
-        let mut s = Saved { name: "x".into(), note: String::new(), program: Program::default(), origin: None };
+        let mut s = Saved { name: "x".into(), note: String::new(), program: Program::default(), origin: None, photos: Vec::new() };
         assert!(!serde_json::to_string(&s).unwrap().contains("origin"));
         s.origin = Some(Origin { cell: "panasonic-eneloop".into(), by: "someone".into(), checked: false });
         let back: Saved = serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
@@ -209,6 +307,96 @@ mod tests {
         // `checked` missing in the file counts as not checked.
         let o: Origin = serde_json::from_str(r#"{"cell":"a","by":"b"}"#).unwrap();
         assert!(!o.checked);
+    }
+
+    fn saved(name: &str, photos: &[&str]) -> Saved {
+        let photos = photos.iter().map(|p| p.to_string()).collect();
+        Saved { name: name.into(), note: String::new(), program: Program::default(), origin: None, photos }
+    }
+
+    fn temp_dir(what: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("mc3000-lib-{what}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        d
+    }
+
+    #[test]
+    fn photos_load_and_save() {
+        // An empty list is not written (older files without it load: see above).
+        assert!(!serde_json::to_string(&saved("a", &[])).unwrap().contains("photos"));
+        let s = saved("a", &["1-2-3.jpg", "4-5-6.jpg"]);
+        let back: Saved = serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
+        assert_eq!(back.photos, s.photos);
+        // Export leaves them out.
+        let lib = Library { programs: vec![s] };
+        assert!(lib.for_export().programs[0].photos.is_empty());
+        assert!(!serde_json::to_string(&lib.for_export()).unwrap().contains("photos"));
+    }
+
+    #[test]
+    fn shared_photos_are_kept_until_no_program_uses_them() {
+        let dir = temp_dir("shared");
+        let a = store_photo(&dir, b"\xff\xd8\xffone").unwrap();
+        let b = store_photo(&dir, b"\xff\xd8\xfftwo").unwrap();
+        assert_ne!(a, b);
+        assert!(photo_name_ok(&a) && dir.join(&a).is_file() && dir.join(&b).is_file());
+        assert_eq!(std::fs::read(dir.join(&a)).unwrap(), b"\xff\xd8\xffone");
+        // A program and its copy ("Copy" clones the references).
+        let mut lib = Library { programs: vec![saved("p", &[&a, &b])] };
+        let copy = lib.programs[0].clone();
+        lib.programs.push(copy);
+        // Removing a photo from one program keeps the file: the copy still uses it.
+        let gone = lib.programs[0].photos.remove(0);
+        lib.drop_unused(&dir, &[gone]);
+        assert!(dir.join(&a).is_file());
+        // Deleting the copy: `a` is used by nobody now, `b` still by the first program.
+        let removed = lib.programs.remove(1);
+        lib.drop_unused(&dir, &removed.photos);
+        assert!(!dir.join(&a).exists());
+        assert!(dir.join(&b).is_file());
+        let removed = lib.programs.remove(0);
+        lib.drop_unused(&dir, &removed.photos);
+        assert!(!dir.join(&b).exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_replaced_photo_keeps_its_place() {
+        let dir = temp_dir("replace");
+        let [a, b, c, d] = [b"\xff\xd8\xffa", b"\xff\xd8\xffb", b"\xff\xd8\xffc", b"\xff\xd8\xffd"].map(|j| store_photo(&dir, j).unwrap());
+        let mut lib = Library { programs: vec![saved("p", &[&a, &b])] };
+        let copy = lib.programs[0].clone();
+        lib.programs.push(copy);
+        // In the first program: same place, and `a` stays on disk because the copy uses it.
+        assert!(lib.replace_photo(&dir, 0, &a, &c));
+        assert_eq!(lib.programs[0].photos, vec![c.clone(), b.clone()]);
+        assert!(dir.join(&a).is_file());
+        // In the copy as well: now nobody uses `a`.
+        assert!(lib.replace_photo(&dir, 1, &a, &d));
+        assert_eq!(lib.programs[1].photos, vec![d.clone(), b.clone()]);
+        assert!(!dir.join(&a).exists());
+        // A photo the program does not have (any more) is not replaced.
+        assert!(!lib.replace_photo(&dir, 0, &a, &d));
+        assert!(!lib.replace_photo(&dir, 5, &b, &d));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn missing_photos_are_skipped_and_forgotten() {
+        let dir = temp_dir("missing");
+        let a = store_photo(&dir, b"\xff\xd8\xffone").unwrap();
+        let mut lib = Library { programs: vec![saved("p", &[&a, "gone.jpg", "../escape.jpg", ".hidden.jpg"]), saved("q", &[])] };
+        assert!(lib.prune_photos(&dir));
+        assert_eq!(lib.programs[0].photos, vec![a.clone()]);
+        assert!(!lib.prune_photos(&dir));
+        // Names that are not ours are never touched on disk.
+        lib.drop_unused(&dir, &["../escape.jpg".to_string()]);
+        // A photo that turns out unreadable later is forgotten everywhere.
+        lib.programs[1].photos.push(a.clone());
+        lib.forget_photo(&dir, &a);
+        assert!(lib.programs.iter().all(|p| p.photos.is_empty()));
+        assert!(!dir.join(&a).exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

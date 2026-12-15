@@ -298,7 +298,7 @@ impl Gh {
         let login = v["login"].as_str().unwrap_or("").to_ascii_lowercase();
         // The login becomes part of file names (`<login>--<name>.json`).
         if login.len() > 39 || !crate::celldb::safe_slug(&login) {
-            return Err("This GitHub account name cannot be used for the database".into());
+            return Err("This GitHub account name cannot be used for the community database".into());
         }
         gh.login = login;
         Ok(gh)
@@ -363,7 +363,7 @@ impl Gh {
         if self.login.eq_ignore_ascii_case(o) {
             return Ok(upstream.clone());
         }
-        step("Preparing your copy (fork) of the database…");
+        step("Preparing your copy (fork) of the community database…");
         let v = self.call("POST", &format!("/repos/{o}/{n}/forks"), Some(&json!({ "default_branch_only": true })))?;
         let fork = v["full_name"].as_str().and_then(split_repo).ok_or_else(unreadable)?;
         let (fo, fname) = &fork;

@@ -87,9 +87,9 @@ pub fn safe_photo(s: &str) -> bool {
 /// Read `index.json`. A cell that cannot be read is skipped, not fatal; programs are brought
 /// inside the charger's limits so what is shown is what would be added.
 pub fn parse_index(bytes: &[u8]) -> Result<Index, String> {
-    let raw: RawIndex = serde_json::from_slice(bytes).map_err(|e| format!("The database index is not readable: {e}"))?;
+    let raw: RawIndex = serde_json::from_slice(bytes).map_err(|e| format!("The community database index is not readable: {e}"))?;
     if raw.version > 1 {
-        return Err("This database needs a newer version of MC3000 Monitor".into());
+        return Err("This community database needs a newer version of MC3000 Monitor".into());
     }
     let mut idx = Index::default();
     for v in raw.cells {
@@ -137,8 +137,8 @@ fn get(url: &str, max: u64) -> Result<Vec<u8>, String> {
             .timeout(std::time::Duration::from_secs(20))
             .call()
             .map_err(|e| match e {
-                ureq::Error::Status(code, _) => format!("The database answered with error {code} ({url})"),
-                e => format!("Could not reach the database: {e}"),
+                ureq::Error::Status(code, _) => format!("The community database answered with error {code} ({url})"),
+                e => format!("Could not reach the community database: {e}"),
             })?
             .into_reader()
             .take(max + 1)
@@ -146,7 +146,7 @@ fn get(url: &str, max: u64) -> Result<Vec<u8>, String> {
             .map_err(|e| e.to_string())?;
     }
     if buf.len() as u64 > max {
-        return Err("The database sent more than expected".into());
+        return Err("The community database sent more than expected".into());
     }
     Ok(buf)
 }

@@ -194,7 +194,7 @@ impl App {
             .frame(egui::Frame::default().fill(Color32::from_rgb(48, 38, 22)).inner_margin(egui::Margin::symmetric(12, 6)))
             .show(ctx, |ui| {
                 ui.label(
-                    RichText::new("⚠ This database is filled by users and nobody checks it. Always compare a program with the label on the cell before you charge.")
+                    RichText::new("⚠ This community database is filled by users and nobody checks it. Always compare a program with the label on the cell before you charge.")
                         .color(WARN),
                 );
             });
@@ -205,7 +205,7 @@ impl App {
         egui::SidePanel::left("dblist").resizable(false).exact_width(300.0).show(ctx, |ui| {
             ui.add_space(6.0);
             ui.horizontal(|ui| {
-                ui.label(RichText::new("Database").size(17.0).strong());
+                ui.label(RichText::new("Community database").size(17.0).strong());
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui.add_enabled(!self.db.loading, egui::Button::new("⟲ Refresh").min_size(Vec2::new(80.0, 26.0))).clicked() {
                         self.db_refresh(ctx);
@@ -281,7 +281,7 @@ impl App {
                             }
                         }
                         let msg = if cells.is_empty() {
-                            Some(if self.db.loading { "Loading the database…" } else { "No cells yet" })
+                            Some(if self.db.loading { "Loading the community database…" } else { "No cells yet" })
                         } else if shown == 0 {
                             Some("No cell matches the search")
                         } else {
@@ -332,7 +332,7 @@ impl App {
             .and_then(|s| self.db.index.as_ref().and_then(|i| i.cells.iter().find(|c| &c.slug == s)))
             .cloned();
         let Some(c) = cell else {
-            let text = if self.db.loading { "Loading the database…" } else { "Pick a cell on the left." };
+            let text = if self.db.loading { "Loading the community database…" } else { "Pick a cell on the left." };
             ui.label(RichText::new(text).color(Color32::GRAY));
             if let (Some(e), None) = (&self.db.error, &self.db.index) {
                 ui.add_space(6.0);
@@ -369,7 +369,7 @@ impl App {
                             let others = c.programs.iter().any(|p| !own(&p.by));
                             let del = ui
                                 .add_enabled(!others, egui::Button::new(RichText::new("Delete").color(C_TEMP)))
-                                .on_hover_text("Take this cell out of the database (with a pull request)")
+                                .on_hover_text("Take this cell out of the community database (with a pull request)")
                                 .on_disabled_hover_text("Programs of others are in this cell, so it cannot be deleted");
                             if del.clicked() {
                                 act = Some(Own::DeleteCell);
@@ -442,7 +442,7 @@ impl App {
                                 let hint = if only {
                                     "This is the cell's only program, so the whole cell is deleted"
                                 } else {
-                                    "Take this program out of the database (with a pull request)"
+                                    "Take this program out of the community database (with a pull request)"
                                 };
                                 let del = ui
                                     .add_enabled(!only || own(&c.submitted_by), egui::Button::new(RichText::new("Delete").color(C_TEMP)))
@@ -521,7 +521,7 @@ impl App {
                 egui::Label::new(
                     RichText::new(
                         "⚠ This program was shared by a user and nobody has checked it. A wrong setting can damage a cell or start a fire. \
-                         Compare every value with the label of your cell. It stays marked ‘from database – unchecked’ until you mark it as checked.",
+                         Compare every value with the label of your cell. It stays marked ‘from community database – unchecked’ until you mark it as checked.",
                     )
                     .size(12.5)
                     .color(WARN),
@@ -549,6 +549,7 @@ impl App {
                 note: p.note.clone(),
                 program: p.program.clone(),
                 origin: Some(Origin { cell: c.slug.clone(), by: p.by.clone(), checked: false }),
+                photos: Vec::new(),
             });
             self.save_lib(ctx);
             self.say(ctx, "Added to the library – marked unchecked until you mark it as checked");

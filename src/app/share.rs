@@ -5,7 +5,7 @@
 use super::{card, program_rows, warning_lines, App, ACCENT, C_TEMP, WARN};
 use crate::celldb::{DbCell, SIZES};
 use crate::github::{self, Change, Content, Fail, PrState};
-use crate::library::Library;
+use crate::library::{Library, Saved};
 use crate::protocol::{Program, TYPE_NAMES};
 use crate::safety::{self, SafetySettings};
 use eframe::egui::{self, Color32, RichText, Vec2};
@@ -22,10 +22,10 @@ const MAX_PHOTO_BYTES: usize = 600 * 1024;
 const MAX_PHOTO_PX: u32 = 1600;
 /// How long a pull request is followed before the window says it is still waiting.
 const FOLLOW: Duration = Duration::from_secs(180);
-const PHOTO_EXT: [&str; 5] = ["jpg", "jpeg", "png", "heic", "heif"];
+pub(super) const PHOTO_EXT: [&str; 5] = ["jpg", "jpeg", "png", "heic", "heif"];
 
 const PERMISSION: &str = "GitHub will ask you to let MC3000 Monitor write to the public repositories of your account. \
-The app only uses this for its own copy (fork) of the cell database, mc3000-cells, to send what you share as a pull request. \
+The app only uses this for its own copy (fork) of the community database, mc3000-cells, to send what you share as a pull request. \
 The sign-in is kept in the macOS Keychain; Sign out removes it.";
 
 // ---------- names, files and checks (no UI, no network) ----------
@@ -343,10 +343,10 @@ fn build_changes(slug: &str, have: &[(String, String)], plan: &Plan) -> Result<V
     let dir = format!("cells/{slug}/");
     let sha_of = |rel: &str| have.iter().find(|(p, _)| p == rel).map(|(_, s)| s.clone());
     if plan.new_cell && !have.is_empty() {
-        return Err("A cell with this name is already in the database. Refresh the list and choose it as an existing cell.".into());
+        return Err("A cell with this name is already in the community database. Refresh the list and choose it as an existing cell.".into());
     }
     if !plan.new_cell && have.is_empty() {
-        return Err("This cell is no longer in the database. Refresh the list.".into());
+        return Err("This cell is no longer in the community database. Refresh the list.".into());
     }
     let mut out = Vec::new();
     let remove = |out: &mut Vec<Change>, rel: &str| out.push(Change { path: format!("{dir}{rel}"), content: None });
@@ -373,7 +373,7 @@ fn build_changes(slug: &str, have: &[(String, String)], plan: &Plan) -> Result<V
         for (i, p) in photos.iter().enumerate() {
             let (name, c) = match p {
                 PhotoSrc::Keep(rel) => {
-                    let sha = sha_of(rel).ok_or("A photo is no longer in the database. Refresh the list and try again.")?;
+                    let sha = sha_of(rel).ok_or("A photo is no longer in the community database. Refresh the list and try again.")?;
                     let ext = if rel.ends_with(".png") { "png" } else { "jpg" };
                     (format!("photos/{}.{ext}", i + 1), Content::Blob(sha))
                 }
@@ -390,7 +390,7 @@ fn build_changes(slug: &str, have: &[(String, String)], plan: &Plan) -> Result<V
     }
     if let Some(old) = &plan.remove {
         if sha_of(&format!("programs/{old}")).is_none() {
-            return Err("This program is no longer in the database. Refresh the list.".into());
+            return Err("This program is no longer in the community database. Refresh the list.".into());
         }
         if plan.program.as_ref().map(|(f, _)| f) != Some(old) {
             remove(&mut out, &format!("programs/{old}"));
@@ -409,7 +409,7 @@ fn build_changes(slug: &str, have: &[(String, String)], plan: &Plan) -> Result<V
 static TMP_ID: AtomicU64 = AtomicU64::new(0);
 
 /// Read a photo (HEIC through macOS `sips`) and make it ready for the database.
-fn prepare_photo(path: &Path) -> Result<Vec<u8>, String> {
+pub(super) fn prepare_photo(path: &Path) -> Result<Vec<u8>, String> {
     let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
     let bytes = if ext == "heic" || ext == "heif" {
         let out = std::env::temp_dir().join(format!("mc3000-share-{}-{}.jpg", std::process::id(), TMP_ID.fetch_add(1, Ordering::Relaxed)));
@@ -470,7 +470,21 @@ fn photo_ready(path: &Path) -> Result<(Vec<u8>, egui::ColorImage), String> {
     Ok((jpeg, thumb))
 }
 
-fn thumbnail(jpeg: &[u8]) -> Result<egui::ColorImage, String> {
+/// The photos of library program `s` that are still there, at most `MAX_PHOTOS`.
+fn library_photos(s: &Saved, dir: &Path) -> Vec<PathBuf> {
+    let ok = |n: &&String| crate::library::photo_name_ok(n) && dir.join(n).is_file();
+    s.photos.iter().filter(ok).map(|n| dir.join(n)).take(MAX_PHOTOS).collect()
+}
+
+/// A photo of a library program: made ready when it was added, so normally used as it is.
+fn library_photo(path: &Path) -> Result<(Vec<u8>, egui::ColorImage), String> {
+    let b = std::fs::read(path).map_err(|e| format!("Photo could not be read: {e}"))?;
+    let jpeg = if b.len() <= MAX_PHOTO_BYTES && b.starts_with(&[0xff, 0xd8, 0xff]) { b } else { shrink_photo(&b)? };
+    let thumb = thumbnail(&jpeg)?;
+    Ok((jpeg, thumb))
+}
+
+pub(super) fn thumbnail(jpeg: &[u8]) -> Result<egui::ColorImage, String> {
     let img = image::load_from_memory(jpeg).map_err(|e| e.to_string())?.thumbnail(240, 240).to_rgba8();
     Ok(egui::ColorImage::from_rgba_unmultiplied([img.width() as usize, img.height() as usize], img.as_raw()))
 }
@@ -647,12 +661,12 @@ fn problems(f: &Form, login: Option<&str>, cells: &[DbCell]) -> Vec<String> {
             if slug.is_empty() && !(f.brand.trim().is_empty() || f.model.trim().is_empty()) {
                 out.push("Brand and model need some letters or digits (a–z, 0–9)".into());
             } else if !slug.is_empty() && cells.iter().any(|c| c.slug == slug) {
-                out.push("This cell is already in the database: choose ‘Cell in the database’ above".into());
+                out.push("This cell is already in the community database: choose ‘Cell in the community database’ above".into());
             }
         }
         _ => {
             if cell.is_none() {
-                out.push("This cell is not in the database list any more. Refresh the Database tab.".into());
+                out.push("This cell is not in the community database list any more. Refresh the Community database tab.".into());
             }
         }
     }
@@ -729,6 +743,45 @@ fn problems(f: &Form, login: Option<&str>, cells: &[DbCell]) -> Vec<String> {
         out.push("Tick the confirmation box".into());
     }
     out
+}
+
+/// Puts `paths` in the window's photo list (at most `MAX_PHOTOS` in all) and returns the ones
+/// to read, with their id.
+fn photo_jobs(f: &mut Form, paths: Vec<PathBuf>, next_id: &mut u64) -> Vec<(u64, PathBuf)> {
+    let mut jobs = Vec::new();
+    for path in paths {
+        if f.photos.len() >= MAX_PHOTOS {
+            break;
+        }
+        let (item, job) = photo_item(path, next_id);
+        f.photos.push(item);
+        jobs.extend(job);
+    }
+    jobs
+}
+
+/// Puts `path` in the place of photo `k` (the cell's own photo, one from the library or a new
+/// one) and returns the job to read it.
+fn replace_photo(f: &mut Form, k: usize, path: PathBuf, next_id: &mut u64) -> Option<(u64, PathBuf)> {
+    if k >= f.photos.len() {
+        return None;
+    }
+    let (item, job) = photo_item(path, next_id);
+    f.photos[k] = item;
+    job
+}
+
+/// A chosen photo for the list, still to be read (with a new id, so a late result for what
+/// it replaces is ignored).
+fn photo_item(path: PathBuf, next_id: &mut u64) -> (PhotoItem, Option<(u64, PathBuf)>) {
+    let id = *next_id;
+    *next_id += 1;
+    let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+    if !PHOTO_EXT.contains(&ext.as_str()) {
+        return (PhotoItem::New { id, name, state: NewPhoto::Failed("not a JPEG, PNG or HEIC photo".into()) }, None);
+    }
+    (PhotoItem::New { id, name, state: NewPhoto::Busy }, Some((id, path)))
 }
 
 // ---------- the worker thread ----------
@@ -821,7 +874,7 @@ fn submit(job: &Job, step: &dyn Fn(&str)) -> Result<Option<(github::Gh, github::
     let upstream = github::repo();
     step("Checking your GitHub sign-in…");
     let gh = github::Gh::connect()?;
-    step("Reading the cell in the database…");
+    step("Reading the cell in the community database…");
     let (base, tree) = gh.head(&upstream)?;
     let have = gh.files_in(&upstream, &tree, &format!("cells/{}", job.slug))?;
     let changes = build_changes(&job.slug, &have, &job.plan)?;
@@ -864,7 +917,7 @@ fn follow(gh: &github::Gh, pr: &github::Pr, step: &dyn Fn(&str)) -> Outcome {
             return Outcome::Waiting;
         }
         let s = start.elapsed().as_secs();
-        step(&format!("Waiting for the database's check… {}:{:02}", s / 60, s % 60));
+        step(&format!("Waiting for the community database's check… {}:{:02}", s / 60, s % 60));
     }
 }
 
@@ -892,6 +945,8 @@ enum Act {
     CancelSignIn,
     SignOut,
     ChoosePhotos,
+    /// Choose another photo for place `k`.
+    ReplacePhoto(usize),
     Send,
     OpenUrl(String),
 }
@@ -1032,13 +1087,13 @@ fn cell_choice_ui(ui: &mut egui::Ui, f: &mut Form, cells: &[DbCell], loading: bo
     heading(ui, "Cell");
     ui.horizontal(|ui| {
         ui.radio_value(&mut f.new_cell, true, "New cell");
-        ui.radio_value(&mut f.new_cell, false, "Cell in the database");
+        ui.radio_value(&mut f.new_cell, false, "Cell in the community database");
     });
     if f.new_cell {
         cell_fields_ui(ui, f);
         let slug = cell_slug(&f.brand, &f.model);
         if !slug.is_empty() {
-            ui.label(RichText::new(format!("Folder in the database: cells/{slug}")).small().color(Color32::GRAY));
+            ui.label(RichText::new(format!("Folder in the community database: cells/{slug}")).small().color(Color32::GRAY));
         }
         return;
     }
@@ -1063,11 +1118,11 @@ fn cell_choice_ui(ui: &mut egui::Ui, f: &mut Form, cells: &[DbCell], loading: bo
             }
             if fits.is_empty() {
                 let t = if loading {
-                    "Loading the database…".to_string()
+                    "Loading the community database…".to_string()
                 } else if cells.iter().any(|c| c.batt_type == f.batt_type) {
                     "No cell matches the search".to_string()
                 } else {
-                    format!("No {} cells in the database yet", type_name(f.batt_type))
+                    format!("No {} cells in the community database yet", type_name(f.batt_type))
                 };
                 ui.label(RichText::new(t).color(Color32::GRAY));
             }
@@ -1088,6 +1143,7 @@ fn photos_ui(ui: &mut egui::Ui, f: &mut Form, slug: Option<&str>, keep_tex: &dyn
         .wrap(),
     );
     let mut remove_at: Option<usize> = None;
+    let mut replace_at: Option<usize> = None;
     ui.horizontal_wrapped(|ui| {
         for (k, p) in f.photos.iter().enumerate() {
             ui.vertical(|ui| {
@@ -1113,14 +1169,22 @@ fn photos_ui(ui: &mut egui::Ui, f: &mut Form, slug: Option<&str>, keep_tex: &dyn
                     }
                     (None, _) => {}
                 }
-                if ui.small_button("Remove").clicked() {
-                    remove_at = Some(k);
-                }
+                ui.horizontal(|ui| {
+                    if ui.small_button("Replace…").on_hover_text("Choose another photo for this place").clicked() {
+                        replace_at = Some(k);
+                    }
+                    if ui.small_button("Remove").clicked() {
+                        remove_at = Some(k);
+                    }
+                });
             });
         }
     });
     if let Some(k) = remove_at {
         f.photos.remove(k);
+    }
+    if let Some(k) = replace_at {
+        act.push(Act::ReplacePhoto(k));
     }
     ui.horizontal(|ui| {
         if ui.add_enabled(f.photos.len() < MAX_PHOTOS, egui::Button::new("Add photos…")).clicked() {
@@ -1172,11 +1236,11 @@ fn outcome_ui(ui: &mut egui::Ui, o: &Outcome, kind: Kind) {
     };
     match o {
         Outcome::Merged => {
-            let what = if matches!(kind, Kind::DeleteCell | Kind::DeleteProgram) { "It has been removed from the database." } else { "It is in the database now." };
-            wrap(ui, &format!("✔ Done. {what} The list in the Database tab can take a few minutes to show it."), green);
+            let what = if matches!(kind, Kind::DeleteCell | Kind::DeleteProgram) { "It has been removed from the community database." } else { "It is in the community database now." };
+            wrap(ui, &format!("✔ Done. {what} The list in the Community database tab can take a few minutes to show it."), green);
         }
         Outcome::Rejected(lines) => {
-            wrap(ui, "The database's check did not accept this:", C_TEMP);
+            wrap(ui, "The community database's check did not accept this:", C_TEMP);
             if lines.is_empty() {
                 wrap(ui, "(no reason given – see the pull request on GitHub)", Color32::GRAY);
             }
@@ -1187,10 +1251,10 @@ fn outcome_ui(ui: &mut egui::Ui, o: &Outcome, kind: Kind) {
         }
         Outcome::Waiting => wrap(
             ui,
-            "The check has not finished yet. Follow the pull request on GitHub and refresh the Database tab later.",
+            "The check has not finished yet. Follow the pull request on GitHub and refresh the Community database tab later.",
             WARN,
         ),
-        Outcome::NothingToSend => wrap(ui, "Nothing to send: the database already has exactly this.", WARN),
+        Outcome::NothingToSend => wrap(ui, "Nothing to send: the community database already has exactly this.", WARN),
         Outcome::Failed(e) => wrap(ui, &e.text, C_TEMP),
     }
 }
@@ -1251,7 +1315,7 @@ impl App {
         self.share_show(ctx, Form::new(Kind::SignIn));
     }
 
-    /// "Share to database…" for library program `i`.
+    /// "Share to community database…" for library program `i`.
     pub(super) fn share_open(&mut self, ctx: &egui::Context, i: usize) {
         let Some(s) = self.lib.programs.get(i) else { return };
         let mut f = Form::new(Kind::Share);
@@ -1266,7 +1330,11 @@ impl App {
         f.name = clean(&g.name, 60);
         f.note = s.note.chars().map(|c| if c.is_control() { ' ' } else { c }).filter(|c| !bad_char(*c)).take(300).collect();
         f.pick = true;
+        // The program's own photos start the list for a new cell (copies: removing one here
+        // leaves the library alone).
+        let photos = library_photos(s, &crate::library::photo_dir());
         self.share_show(ctx, f);
+        self.share_photos(ctx, photos, library_photo);
     }
 
     pub(super) fn share_edit_cell(&mut self, ctx: &egui::Context, c: &DbCell) {
@@ -1305,23 +1373,22 @@ impl App {
     }
 
     pub(super) fn share_add_photos(&mut self, ctx: &egui::Context, paths: Vec<PathBuf>) {
+        self.share_photos(ctx, paths, photo_ready);
+    }
+
+    /// Adds `paths` to the window's photos; `make` reads each in a thread.
+    fn share_photos(&mut self, ctx: &egui::Context, paths: Vec<PathBuf>, make: fn(&Path) -> Result<(Vec<u8>, egui::ColorImage), String>) {
         let Some(f) = self.share.form.as_mut() else { return };
-        for path in paths {
-            if f.photos.len() >= MAX_PHOTOS {
-                break;
-            }
-            let id = self.share.next_id;
-            self.share.next_id += 1;
-            let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-            let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
-            if !PHOTO_EXT.contains(&ext.as_str()) {
-                f.photos.push(PhotoItem::New { id, name, state: NewPhoto::Failed("not a JPEG, PNG or HEIC photo".into()) });
-                continue;
-            }
-            f.photos.push(PhotoItem::New { id, name, state: NewPhoto::Busy });
+        let jobs = photo_jobs(f, paths, &mut self.share.next_id);
+        self.share_read(ctx, jobs, make);
+    }
+
+    /// Reads the photos of `jobs` in threads; the window gets them by id.
+    fn share_read(&self, ctx: &egui::Context, jobs: Vec<(u64, PathBuf)>, make: fn(&Path) -> Result<(Vec<u8>, egui::ColorImage), String>) {
+        for (id, path) in jobs {
             let (tx, ctx) = (self.share.tx.clone(), ctx.clone());
             std::thread::spawn(move || {
-                let r = photo_ready(&path);
+                let r = make(&path);
                 let _ = tx.send(Msg::Photo { id, r });
                 ctx.request_repaint();
             });
@@ -1415,11 +1482,11 @@ impl App {
                         None => {
                             // The window was closed meanwhile: say how it ended.
                             let t = match outcome {
-                                Outcome::Merged => "Your change is in the cell database".to_string(),
-                                Outcome::Rejected(_) => "The cell database's check did not accept your change – see the pull request on GitHub".to_string(),
-                                Outcome::Waiting => "The cell database's check has not finished yet – see the pull request on GitHub".to_string(),
-                                Outcome::NothingToSend => "Nothing was sent: the database already had exactly this".to_string(),
-                                Outcome::Failed(e) => format!("Sending to the cell database failed: {}", e.text),
+                                Outcome::Merged => "Your change is in the community database".to_string(),
+                                Outcome::Rejected(_) => "The community database's check did not accept your change – see the pull request on GitHub".to_string(),
+                                Outcome::Waiting => "The community database's check has not finished yet – see the pull request on GitHub".to_string(),
+                                Outcome::NothingToSend => "Nothing was sent: the community database already had exactly this".to_string(),
+                                Outcome::Failed(e) => format!("Sending to the community database failed: {}", e.text),
                             };
                             self.say(ctx, t);
                         }
@@ -1462,11 +1529,11 @@ impl App {
         let probs = problems(&f, self.share.login.as_deref(), self.db.cells());
         let title = match f.kind {
             Kind::SignIn => "Sign in to GitHub",
-            Kind::Share => "Share to database",
-            Kind::EditCell => "Edit cell in the database",
-            Kind::EditProgram => "Edit program in the database",
-            Kind::DeleteProgram => "Delete program from the database",
-            Kind::DeleteCell => "Delete cell from the database",
+            Kind::Share => "Share to the community database",
+            Kind::EditCell => "Edit cell in the community database",
+            Kind::EditProgram => "Edit program in the community database",
+            Kind::DeleteProgram => "Delete program from the community database",
+            Kind::DeleteCell => "Delete cell from the community database",
         };
         let mut open = true;
         let mut close = false;
@@ -1489,7 +1556,7 @@ impl App {
                     ui.add_enabled_ui(!locked, |ui| match f.kind {
                         Kind::SignIn => {}
                         Kind::Share => {
-                            ui.label(RichText::new(format!("Shares a copy of the library program as a pull request to the open cell database ({}/{}). Everyone can see and use it.", github::repo().0, github::repo().1)).small().color(Color32::GRAY));
+                            ui.label(RichText::new(format!("Shares a copy of the library program as a pull request to the community database ({}/{}). Everyone can see and use it.", github::repo().0, github::repo().1)).small().color(Color32::GRAY));
                             cell_choice_ui(ui, &mut f, db.cells(), db.is_loading());
                             if f.new_cell {
                                 let slug = cell_slug(&f.brand, &f.model);
@@ -1509,7 +1576,7 @@ impl App {
                         }
                         Kind::DeleteProgram | Kind::DeleteCell => {
                             let t = if f.kind == Kind::DeleteCell {
-                                format!("The cell {} {} is taken out of the database, with its photos and programs.", f.brand, f.model)
+                                format!("The cell {} {} is taken out of the community database, with its photos and programs.", f.brand, f.model)
                             } else {
                                 format!("The program ‘{}’ is taken out of the cell {} {}.", f.name, f.brand, f.model)
                             };
@@ -1587,6 +1654,16 @@ impl App {
                 Act::ChoosePhotos => {
                     if let Some(paths) = rfd::FileDialog::new().add_filter("Photo", &PHOTO_EXT).pick_files() {
                         self.share_add_photos(ctx, paths);
+                    }
+                }
+                Act::ReplacePhoto(k) => {
+                    // Only the window's list changes; the library keeps its own photos.
+                    if let Some(path) = rfd::FileDialog::new().add_filter("Photo", &PHOTO_EXT).pick_file() {
+                        let job = match self.share.form.as_mut() {
+                            Some(f) => replace_photo(f, k, path, &mut self.share.next_id),
+                            None => None,
+                        };
+                        self.share_read(ctx, job.into_iter().collect(), photo_ready);
                     }
                 }
                 Act::Send => self.share_send(ctx),
@@ -1807,7 +1884,7 @@ mod tests {
         // An existing cell needs no photos, but the slug of the new cell must not exist yet.
         f.brand = "B".into();
         f.model = "M".into();
-        assert!(problems(&f, Some("me"), &cells).iter().any(|p| p.contains("already in the database")));
+        assert!(problems(&f, Some("me"), &cells).iter().any(|p| p.contains("already in the community database")));
         f.new_cell = false;
         f.slug = Some("b-m".into());
         assert!(problems(&f, Some("me"), &cells).is_empty());
@@ -1992,6 +2069,55 @@ mod tests {
     fn ready_photo(ctx: &egui::Context, id: u64, path: &Path) -> PhotoItem {
         let (jpeg, thumb) = photo_ready(path).unwrap();
         PhotoItem::New { id, name: "cell.png".into(), state: NewPhoto::Ready { jpeg, tex: ctx.load_texture(format!("test-{id}"), thumb, egui::TextureOptions::LINEAR) } }
+    }
+
+    #[test]
+    fn library_photos_start_the_share_form() {
+        let dir = std::env::temp_dir().join(format!("mc3000-share-lib-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let a = crate::library::store_photo(&dir, &jpeg(&noisy(400, 300), 80)).unwrap();
+        let b = crate::library::store_photo(&dir, &jpeg(&noisy(300, 400), 80)).unwrap();
+        let s = Saved {
+            name: "Panasonic eneloop BK-3MCDE (AA)".into(),
+            note: String::new(),
+            program: Program::default(),
+            origin: None,
+            photos: vec![a.clone(), "gone.jpg".into(), "../x.jpg".into(), b.clone()],
+        };
+        // Only the photos that are there, in order.
+        let paths = library_photos(&s, &dir);
+        assert_eq!(paths, vec![dir.join(&a), dir.join(&b)]);
+        let mut f = Form::new(Kind::Share);
+        let mut next = 10;
+        let jobs = photo_jobs(&mut f, paths, &mut next);
+        assert_eq!(jobs.iter().map(|j| j.0).collect::<Vec<_>>(), vec![10, 11]);
+        assert!(f.photos.iter().all(|p| matches!(p, PhotoItem::New { state: NewPhoto::Busy, .. })) && f.photos.len() == 2);
+        // They were made ready when added, so they are sent as they are.
+        let (bytes, thumb) = library_photo(&jobs[0].1).unwrap();
+        assert_eq!(bytes, std::fs::read(dir.join(&a)).unwrap());
+        assert!(thumb.size[0] <= 240 && thumb.size[1] <= 240);
+        // Never more than the database takes.
+        let many: Vec<PathBuf> = (0..8).map(|_| dir.join(&a)).collect();
+        photo_jobs(&mut f, many, &mut next);
+        assert_eq!(f.photos.len(), MAX_PHOTOS);
+        // Replacing a filled-in library photo: same place, a new id, the library file untouched.
+        let other = dir.join("other.png");
+        image::RgbImage::new(20, 20).save(&other).unwrap();
+        let (id, p) = replace_photo(&mut f, 0, other.clone(), &mut next).unwrap();
+        assert_eq!(p, other);
+        assert!(matches!(&f.photos[0], PhotoItem::New { id: i, name, state: NewPhoto::Busy } if *i == id && name == "other.png"));
+        assert!(matches!(&f.photos[1], PhotoItem::New { id: 11, .. }));
+        assert_eq!(f.photos.len(), MAX_PHOTOS);
+        assert!(dir.join(&a).is_file());
+        // A cell's own photo in Edit cell is replaced in its place too; no place, no job.
+        let mut e = Form::new(Kind::EditCell);
+        e.photos = vec![PhotoItem::Keep("photos/1.jpg".into()), PhotoItem::Keep("photos/2.jpg".into())];
+        assert!(replace_photo(&mut e, 0, other.clone(), &mut next).is_some());
+        assert!(matches!(&e.photos[0], PhotoItem::New { .. }) && matches!(&e.photos[1], PhotoItem::Keep(p) if p == "photos/2.jpg"));
+        assert!(replace_photo(&mut e, 2, other, &mut next).is_none());
+        assert!(replace_photo(&mut e, 1, dir.join("notes.txt"), &mut next).is_none());
+        assert!(matches!(&e.photos[1], PhotoItem::New { state: NewPhoto::Failed(_), .. }));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn test_png(dir: &Path) -> PathBuf {
