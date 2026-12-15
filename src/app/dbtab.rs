@@ -307,6 +307,9 @@ impl App {
                 }
                 ui.label(RichText::new(t).small().color(Color32::GRAY));
             }
+            if ui.small_button("Open the database on GitHub").clicked() {
+                crate::firmware::open_url(&celldb::repo_web());
+            }
             // GitHub sign-in: needed to share, and to edit or delete your own cells and programs.
             ui.horizontal(|ui| match self.share.login.clone() {
                 Some(l) => {
@@ -366,6 +369,9 @@ impl App {
                                 c.slug,
                                 c.slug
                             ));
+                        }
+                        if ui.button("View on GitHub").on_hover_text("Open this cell's folder in the community database on GitHub").clicked() {
+                            crate::firmware::open_url(&format!("{}/tree/main/cells/{}", celldb::repo_web(), c.slug));
                         }
                         if own(&c.submitted_by) {
                             let others = c.programs.iter().any(|p| !own(&p.by));
