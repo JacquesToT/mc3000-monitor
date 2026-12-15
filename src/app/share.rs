@@ -2,7 +2,7 @@
 //! submissions there. Every change is one pull request: the database's check merges it, or
 //! closes it with its reasons, which this window shows.
 
-use super::{card, program_rows, warning_lines, App, ACCENT, C_TEMP, WARN};
+use super::{card, danger_button, go_button, program_rows, warning_lines, App, ACCENT, C_TEMP, FIELD, MUTED, READY_FG, WARN};
 use crate::celldb::{DbCell, SIZES};
 use crate::github::{self, Change, Content, Fail, PrState};
 use crate::library::{Library, Saved};
@@ -995,7 +995,7 @@ impl Default for ShareState {
 fn account_ui(ui: &mut egui::Ui, st: &ShareState, act: &mut Vec<Act>) {
     if let Some(l) = &st.login {
         ui.horizontal(|ui| {
-            ui.label(RichText::new(format!("Signed in to GitHub as {l}")).color(Color32::GRAY));
+            ui.label(RichText::new(format!("Signed in to GitHub as {l}")).color(MUTED));
             if !github::token_from_env() && ui.small_button("Sign out").clicked() {
                 act.push(Act::SignOut);
             }
@@ -1004,7 +1004,7 @@ fn account_ui(ui: &mut egui::Ui, st: &ShareState, act: &mut Vec<Act>) {
     }
     card(ui, |ui| {
         ui.label(RichText::new("Sign in with GitHub").strong());
-        ui.add(egui::Label::new(RichText::new(PERMISSION).small().color(Color32::LIGHT_GRAY)).wrap());
+        ui.add(egui::Label::new(RichText::new(PERMISSION).small().color(MUTED)).wrap());
         ui.add_space(4.0);
         if st.checking {
             ui.horizontal(|ui| {
@@ -1093,7 +1093,7 @@ fn cell_choice_ui(ui: &mut egui::Ui, f: &mut Form, cells: &[DbCell], loading: bo
         cell_fields_ui(ui, f);
         let slug = cell_slug(&f.brand, &f.model);
         if !slug.is_empty() {
-            ui.label(RichText::new(format!("Folder in the community database: cells/{slug}")).small().color(Color32::GRAY));
+            ui.label(RichText::new(format!("Folder in the community database: cells/{slug}")).small().color(MUTED));
         }
         return;
     }
@@ -1107,7 +1107,7 @@ fn cell_choice_ui(ui: &mut egui::Ui, f: &mut Form, cells: &[DbCell], loading: bo
             words.iter().all(|w| hay.contains(w))
         })
         .collect();
-    egui::Frame::default().fill(Color32::from_rgb(16, 17, 20)).corner_radius(6.0).inner_margin(4.0).show(ui, |ui| {
+    egui::Frame::default().fill(FIELD).corner_radius(8.0).inner_margin(4.0).show(ui, |ui| {
         egui::ScrollArea::vertical().id_salt("share_cells").max_height(140.0).auto_shrink([false, true]).show(ui, |ui| {
             for c in &fits {
                 let on = f.slug.as_deref() == Some(c.slug.as_str());
@@ -1124,11 +1124,11 @@ fn cell_choice_ui(ui: &mut egui::Ui, f: &mut Form, cells: &[DbCell], loading: bo
                 } else {
                     format!("No {} cells in the community database yet", type_name(f.batt_type))
                 };
-                ui.label(RichText::new(t).color(Color32::GRAY));
+                ui.label(RichText::new(t).color(MUTED));
             }
         });
     });
-    ui.label(RichText::new(format!("Only {} cells are listed: the program's battery type.", type_name(f.batt_type))).small().color(Color32::GRAY));
+    ui.label(RichText::new(format!("Only {} cells are listed: the program's battery type.", type_name(f.batt_type))).small().color(MUTED));
 }
 
 /// Thumbnails with a remove button, and a button to add more.
@@ -1138,7 +1138,7 @@ fn photos_ui(ui: &mut egui::Ui, f: &mut Form, slug: Option<&str>, keep_tex: &dyn
         egui::Label::new(
             RichText::new("1 to 5 photos of the cell itself, with the label readable. They are made smaller and saved without location data.")
                 .small()
-                .color(Color32::GRAY),
+                .color(MUTED),
         )
         .wrap(),
     );
@@ -1165,7 +1165,7 @@ fn photos_ui(ui: &mut egui::Ui, f: &mut Form, slug: Option<&str>, keep_tex: &dyn
                         ui.add(egui::Label::new(RichText::new(format!("{name}: {e}")).small().color(C_TEMP)).wrap());
                     }
                     (None, PhotoItem::Keep(path)) => {
-                        ui.add_sized(Vec2::new(90.0, 90.0), egui::Label::new(RichText::new(path.as_str()).small().color(Color32::GRAY)));
+                        ui.add_sized(Vec2::new(90.0, 90.0), egui::Label::new(RichText::new(path.as_str()).small().color(MUTED)));
                     }
                     (None, _) => {}
                 }
@@ -1190,7 +1190,7 @@ fn photos_ui(ui: &mut egui::Ui, f: &mut Form, slug: Option<&str>, keep_tex: &dyn
         if ui.add_enabled(f.photos.len() < MAX_PHOTOS, egui::Button::new("Add photos…")).clicked() {
             act.push(Act::ChoosePhotos);
         }
-        ui.label(RichText::new("or drop them on this window").small().color(Color32::GRAY));
+        ui.label(RichText::new("or drop them on this window").small().color(MUTED));
     });
 }
 
@@ -1221,7 +1221,7 @@ fn program_ui(ui: &mut egui::Ui, f: &mut Form, lib: &Library, safety_settings: &
     });
     egui::Grid::new("share_rows").num_columns(2).spacing([16.0, 3.0]).show(ui, |ui| {
         for (label, value) in program_rows(&f.program) {
-            ui.label(RichText::new(label).color(Color32::LIGHT_GRAY));
+            ui.label(RichText::new(label).color(MUTED));
             ui.label(RichText::new(value).monospace());
             ui.end_row();
         }
@@ -1230,7 +1230,7 @@ fn program_ui(ui: &mut egui::Ui, f: &mut Form, lib: &Library, safety_settings: &
 }
 
 fn outcome_ui(ui: &mut egui::Ui, o: &Outcome, kind: Kind) {
-    let green = Color32::from_rgb(110, 220, 120);
+    let green = READY_FG;
     let wrap = |ui: &mut egui::Ui, t: &str, c: Color32| {
         ui.add(egui::Label::new(RichText::new(t).color(c)).wrap());
     };
@@ -1242,12 +1242,12 @@ fn outcome_ui(ui: &mut egui::Ui, o: &Outcome, kind: Kind) {
         Outcome::Rejected(lines) => {
             wrap(ui, "The community database's check did not accept this:", C_TEMP);
             if lines.is_empty() {
-                wrap(ui, "(no reason given – see the pull request on GitHub)", Color32::GRAY);
+                wrap(ui, "(no reason given – see the pull request on GitHub)", MUTED);
             }
             for l in lines {
                 wrap(ui, &format!("• {l}"), C_TEMP);
             }
-            wrap(ui, "Fix it and send again.", Color32::GRAY);
+            wrap(ui, "Fix it and send again.", MUTED);
         }
         Outcome::Waiting => wrap(
             ui,
@@ -1556,7 +1556,7 @@ impl App {
                     ui.add_enabled_ui(!locked, |ui| match f.kind {
                         Kind::SignIn => {}
                         Kind::Share => {
-                            ui.label(RichText::new(format!("Shares a copy of the library program as a pull request to the community database ({}/{}). Everyone can see and use it.", github::repo().0, github::repo().1)).small().color(Color32::GRAY));
+                            ui.label(RichText::new(format!("Shares a copy of the library program as a pull request to the community database ({}/{}). Everyone can see and use it.", github::repo().0, github::repo().1)).small().color(MUTED));
                             cell_choice_ui(ui, &mut f, db.cells(), db.is_loading());
                             if f.new_cell {
                                 let slug = cell_slug(&f.brand, &f.model);
@@ -1571,7 +1571,7 @@ impl App {
                             photos_ui(ui, &mut f, slug.as_deref(), &keep_tex, &mut act);
                         }
                         Kind::EditProgram => {
-                            ui.label(RichText::new(format!("Cell: {} {} · {}", f.brand, f.model, f.size)).color(Color32::LIGHT_GRAY));
+                            ui.label(RichText::new(format!("Cell: {} {} · {}", f.brand, f.model, f.size)).color(MUTED));
                             program_ui(ui, &mut f, &self.lib, &self.app_settings.safety);
                         }
                         Kind::DeleteProgram | Kind::DeleteCell => {
@@ -1585,7 +1585,7 @@ impl App {
                                 egui::Label::new(
                                     RichText::new("This is done with a pull request, like sharing. People who already added it to their library keep their copy.")
                                         .small()
-                                        .color(Color32::GRAY),
+                                        .color(MUTED),
                                 )
                                 .wrap(),
                             );
@@ -1633,9 +1633,8 @@ impl App {
                         Kind::EditCell | Kind::EditProgram => "Send changes",
                         _ => "Delete",
                     };
-                    let fill = if deleting { Color32::from_rgb(190, 60, 60) } else { Color32::from_rgb(40, 150, 80) };
                     let can = probs.is_empty() && !locked;
-                    if ui.add_enabled(can, egui::Button::new(RichText::new(label).color(Color32::WHITE)).fill(fill)).clicked() {
+                    if ui.add_enabled(can, if deleting { danger_button(label) } else { go_button(label) }).clicked() {
                         act.push(Act::Send);
                     }
                     if ui.button("Close").clicked() {

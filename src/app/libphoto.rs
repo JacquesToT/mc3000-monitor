@@ -2,9 +2,9 @@
 //! copies in the app's data folder (the originals are left alone).
 
 use super::share::{prepare_photo, thumbnail, PHOTO_EXT};
-use super::{App, C_TEMP};
+use super::{dashed_rect, App, C_TEMP, DASH_ADD, FIELD, MUTED, TEXT};
 use crate::library::{self, MAX_PHOTOS};
-use eframe::egui::{self, Color32, RichText, Vec2};
+use eframe::egui::{self, Color32, Pos2, RichText, Stroke, Vec2};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver, Sender};
@@ -59,6 +59,18 @@ fn load(name: &str, big: bool) -> Result<egui::ColorImage, String> {
     }
     let img = image::load_from_memory(&bytes).map_err(|e| e.to_string())?.to_rgba8();
     Ok(egui::ColorImage::from_rgba_unmultiplied([img.width() as usize, img.height() as usize], img.as_raw()))
+}
+
+/// The part of a picture of `size` that fills a tile of `tile` (cut equally at both sides).
+fn cover_uv(size: Vec2, tile: Vec2) -> egui::Rect {
+    let (pic, room) = (size.x / size.y.max(1.0), tile.x / tile.y);
+    if pic > room {
+        let w = room / pic;
+        egui::Rect::from_min_max(Pos2::new((1.0 - w) / 2.0, 0.0), Pos2::new((1.0 + w) / 2.0, 1.0))
+    } else {
+        let h = pic / room;
+        egui::Rect::from_min_max(Pos2::new(0.0, (1.0 - h) / 2.0), Pos2::new(1.0, (1.0 + h) / 2.0))
+    }
 }
 
 /// Makes a chosen photo ready (as for the database: upright, at most 1600 px, JPEG without
@@ -163,7 +175,9 @@ impl App {
         }
     }
 
-    /// The "Photos" row of the program editor, for library program `i`.
+    /// The "Photos" row of the program editor, for library program `i`: a tile per photo
+    /// (Replace and Remove show on it while the pointer is on it, and in its menu) and a
+    /// "+ Add" tile.
     pub(super) fn lib_photos_ui(&mut self, ui: &mut egui::Ui, i: usize) {
         let ctx = ui.ctx().clone();
         let Some(photos) = self.lib.programs.get(i).map(|s| s.photos.clone()) else { return };
@@ -174,67 +188,85 @@ impl App {
             }
         }
         let (mut remove, mut replace, mut show, mut choose) = (None, None, None, false);
-        ui.horizontal_top(|ui| {
-            // Left, as the editor's labels: the title and the button; right: the photos.
-            ui.allocate_ui_with_layout(Vec2::new(150.0, 0.0), egui::Layout::top_down(egui::Align::Min), |ui| {
-                ui.set_width(150.0);
-                ui.label(RichText::new("Photos").color(Color32::LIGHT_GRAY));
-                let full = photos.len() + self.libphoto.adding >= MAX_PHOTOS;
-                if ui
-                    .add_enabled(!full, egui::Button::new("Add photo…"))
-                    .on_hover_text("A photo of the cell with its label readable. A copy is kept, made smaller and without location data.")
-                    .on_disabled_hover_text(format!("At most {MAX_PHOTOS} photos"))
-                    .clicked()
-                {
-                    choose = true;
+        ui.label(RichText::new("Photos").color(MUTED));
+        ui.add_space(4.0);
+        const TILE: Vec2 = Vec2::new(96.0, 72.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(10.0, 10.0);
+            for (k, n) in photos.iter().enumerate() {
+                let (rect, r) = ui.allocate_exact_size(TILE, egui::Sense::click());
+                match self.libphoto.thumbs.get(n) {
+                    Some(Thumb::Ready(tex)) => {
+                        egui::Image::from_texture(egui::load::SizedTexture::new(tex.id(), TILE))
+                            .uv(cover_uv(tex.size_vec2(), TILE))
+                            .corner_radius(8.0)
+                            .paint_at(ui, rect);
+                    }
+                    _ => {
+                        ui.painter().rect_filled(rect, 8.0, FIELD);
+                        egui::Spinner::new().paint_at(ui, egui::Rect::from_center_size(rect.center(), Vec2::splat(20.0)));
+                    }
                 }
-                if self.libphoto.adding + self.libphoto.replacing > 0 {
-                    ui.horizontal(|ui| {
-                        ui.spinner();
-                        ui.label(RichText::new("Preparing…").small().color(Color32::GRAY));
-                    });
+                if ui.rect_contains_pointer(rect) {
+                    // Replace and Remove on a dark strip at the bottom of the tile.
+                    let strip = egui::Rect::from_min_max(Pos2::new(rect.left(), rect.bottom() - 24.0), rect.max);
+                    ui.painter().rect_filled(strip, egui::CornerRadius { nw: 0, ne: 0, sw: 8, se: 8 }, Color32::from_black_alpha(190));
+                    let mut b = ui.new_child(egui::UiBuilder::new().max_rect(strip).layout(egui::Layout::left_to_right(egui::Align::Center)));
+                    b.spacing_mut().item_spacing.x = 0.0;
+                    b.spacing_mut().button_padding = Vec2::new(5.0, 2.0);
+                    let small = |t: &str| egui::Button::new(RichText::new(t).size(11.5).color(TEXT)).frame(false);
+                    if b.add(small("Replace…")).on_hover_text("Choose another photo for this place").clicked() {
+                        replace = Some(k);
+                    }
+                    if b.add(small("Remove")).on_hover_text("Remove this photo from the program").clicked() {
+                        remove = Some(k);
+                    }
                 }
-            });
-            ui.vertical(|ui| {
-                if photos.is_empty() && self.libphoto.adding == 0 {
-                    ui.label(RichText::new("None yet").color(Color32::GRAY));
+                let r = r.on_hover_text("Click for a larger view").on_hover_cursor(egui::CursorIcon::PointingHand);
+                if r.clicked() {
+                    show = Some(n.clone());
                 }
-                // Fixed cells, as many on a row as fit (each with its buttons under it).
-                const CELL: Vec2 = Vec2::new(88.0, 64.0);
-                let gap = ui.spacing().item_spacing.x;
-                let per_row = (((ui.available_width() + gap) / (CELL.x + gap)).floor() as usize).max(1);
-                for (r, row) in photos.chunks(per_row).enumerate() {
-                    ui.horizontal_top(|ui| {
-                        for (c, n) in row.iter().enumerate() {
-                            let k = r * per_row + c;
-                            ui.allocate_ui_with_layout(Vec2::new(CELL.x, 0.0), egui::Layout::top_down(egui::Align::Min), |ui| {
-                                ui.set_width(CELL.x);
-                                match self.libphoto.thumbs.get(n) {
-                                    Some(Thumb::Ready(tex)) => {
-                                        let s = tex.size_vec2();
-                                        let size = s * (CELL.x / s.x.max(1.0)).min(CELL.y / s.y.max(1.0));
-                                        let img = egui::Image::from_texture(egui::load::SizedTexture::new(tex.id(), size)).corner_radius(4.0).sense(egui::Sense::click());
-                                        if ui.add(img).on_hover_text("Click for a larger view").on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
-                                            show = Some(n.clone());
-                                        }
-                                    }
-                                    _ => {
-                                        ui.add_sized(CELL, egui::Spinner::new());
-                                    }
-                                }
-                                if ui.small_button("Replace…").on_hover_text("Choose another photo for this place").clicked() {
-                                    replace = Some(k);
-                                }
-                                if ui.small_button("Remove").on_hover_text("Remove this photo from the program").clicked() {
-                                    remove = Some(k);
-                                }
-                            });
-                        }
-                    });
-                    ui.add_space(4.0);
-                }
-            });
+                r.context_menu(|ui| {
+                    if ui.button("Show large").clicked() {
+                        show = Some(n.clone());
+                        ui.close_menu();
+                    }
+                    if ui.button("Replace…").clicked() {
+                        replace = Some(k);
+                        ui.close_menu();
+                    }
+                    if ui.button("Remove").clicked() {
+                        remove = Some(k);
+                        ui.close_menu();
+                    }
+                });
+            }
+            for _ in 0..self.libphoto.adding {
+                let (rect, _) = ui.allocate_exact_size(TILE, egui::Sense::hover());
+                ui.painter().rect_filled(rect, 8.0, FIELD);
+                egui::Spinner::new().paint_at(ui, egui::Rect::from_center_size(rect.center(), Vec2::splat(20.0)));
+            }
+            let full = photos.len() + self.libphoto.adding >= MAX_PHOTOS;
+            let (rect, r) = ui.allocate_exact_size(TILE, if full { egui::Sense::hover() } else { egui::Sense::click() });
+            dashed_rect(ui.painter(), rect.shrink(0.5), 8.0, Stroke::new(1.0_f32, DASH_ADD));
+            let c = if full { DASH_ADD } else if r.hovered() { TEXT } else { MUTED };
+            ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, "+ Add", egui::FontId::proportional(13.0), c);
+            if full {
+                r.on_hover_text(format!("At most {MAX_PHOTOS} photos"));
+            } else if r
+                .on_hover_text("A photo of the cell with its label readable. A copy is kept, made smaller and without location data.")
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .clicked()
+            {
+                choose = true;
+            }
         });
+        if self.libphoto.replacing > 0 {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label(RichText::new("Preparing…").small().color(MUTED));
+            });
+        }
         if let Some(e) = &self.libphoto.error {
             ui.label(RichText::new(format!("The photo could not be added: {e}")).small().color(C_TEMP));
         }

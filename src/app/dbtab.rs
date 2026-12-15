@@ -1,12 +1,15 @@
 //! The Database tab: browse the open cell database and copy programs to the library.
 
-use super::{card, program_rows, warning_lines, App, ACCENT, C_TEMP, WARN};
+use super::{
+    chip, chip_spacing, go_button, link, program_rows, search_field, short_summary, truncated, value_rows, warning_lines, App, ACCENT, BG, C_TEMP, FIELD, HOVER, MUTED,
+    ON_ACCENT, SELECTED, SURFACE, TEXT, WARN,
+};
 use crate::celldb::{self, DbCell, DbProgram, Index, Msg};
 use crate::library::{Library, Origin, Saved};
 use crate::protocol::TYPE_NAMES;
 use crate::safety;
 use eframe::egui::{self, Color32, Pos2, RichText, Vec2};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::mpsc::{channel, Receiver, Sender};
 
 enum Photo {
@@ -34,6 +37,8 @@ pub struct DbState {
     /// The program (cell slug, index) to add to the library after the question, and the slot
     /// to put it in as well.
     add: Option<(String, usize, Option<usize>)>,
+    /// Programs shown the other way than by default (the first open, the rest closed).
+    toggled: HashSet<(String, usize)>,
 }
 
 impl Default for DbState {
@@ -53,6 +58,7 @@ impl Default for DbState {
             photos: HashMap::new(),
             big: None,
             add: None,
+            toggled: HashSet::new(),
         }
     }
 }
@@ -106,43 +112,26 @@ fn matches(c: &DbCell, words: &[String], ty: Option<u8>, size: Option<&str>) -> 
     words.iter().all(|w| hay.contains(w))
 }
 
-/// A filter button in the style of the library's.
-fn chip(ui: &mut egui::Ui, text: &str, on: bool) -> bool {
-    let t = RichText::new(text).small().color(if on { Color32::BLACK } else { Color32::LIGHT_GRAY });
-    ui.add(egui::Button::new(t).fill(if on { ACCENT } else { Color32::from_rgb(44, 47, 54) }).corner_radius(9.0)).clicked()
-}
-
 /// One cell in the list: brand and model on top, size, capacity and programs below.
 fn cell_row(ui: &mut egui::Ui, c: &DbCell, selected: bool) -> egui::Response {
-    let (rect, r) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 42.0), egui::Sense::click());
+    let w = ui.available_width();
+    let (rect, r) = ui.allocate_exact_size(Vec2::new(w, 50.0), egui::Sense::click());
     let painter = ui.painter_at(rect);
     let bg = if selected {
-        ACCENT.linear_multiply(0.30)
+        SELECTED
     } else if r.hovered() {
-        Color32::from_rgb(36, 38, 44)
+        HOVER
     } else {
         Color32::TRANSPARENT
     };
-    painter.rect_filled(rect, 4.0, bg);
-    if selected {
-        painter.rect_filled(egui::Rect::from_min_size(rect.min, Vec2::new(3.0, rect.height())), 1.5, ACCENT);
-    }
-    let x = rect.left() + 10.0;
-    painter.text(
-        Pos2::new(x, rect.top() + 4.0),
-        egui::Align2::LEFT_TOP,
-        format!("{} {}", c.brand, c.model),
-        egui::FontId::proportional(14.0),
-        Color32::WHITE,
-    );
+    painter.rect_filled(rect, 8.0, bg);
+    let x = rect.left() + 12.0;
+    let name = truncated(ui, &format!("{} {}", c.brand, c.model), egui::FontId::proportional(14.0), TEXT, w - 24.0);
+    painter.galley(Pos2::new(x, rect.top() + 9.0), name, TEXT);
     let n = c.programs.len();
-    painter.text(
-        Pos2::new(x, rect.bottom() - 5.0),
-        egui::Align2::LEFT_BOTTOM,
-        format!("{} · {} mAh · {} program{}", c.size, c.capacity_mah, n, if n == 1 { "" } else { "s" }),
-        egui::FontId::monospace(11.0),
-        Color32::GRAY,
-    );
+    let line = format!("{} · {} mAh · {} program{}", c.size, c.capacity_mah, n, if n == 1 { "" } else { "s" });
+    let line = truncated(ui, &line, egui::FontId::proportional(12.0), MUTED, w - 24.0);
+    painter.galley(Pos2::new(x, rect.top() + 29.0), line, MUTED);
     r
 }
 
@@ -190,146 +179,150 @@ impl App {
         }
     }
 
-    /// The fixed notice at the top of the tab.
-    pub(super) fn db_banner(&self, ctx: &egui::Context) {
-        egui::TopBottomPanel::top("dbwarn")
-            .frame(egui::Frame::default().fill(Color32::from_rgb(48, 38, 22)).inner_margin(egui::Margin::symmetric(12, 6)))
-            .show(ctx, |ui| {
-                ui.label(
-                    RichText::new("⚠ This community database is filled by users and nobody checks it. Always compare a program with the label on the cell before you charge.")
-                        .color(WARN),
-                );
-            });
+    /// GitHub sign-in, in the top bar (drawn right to left): needed to share, and to edit or
+    /// delete your own cells and programs.
+    pub(super) fn db_account_ui(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        match self.share.login.clone() {
+            Some(l) => {
+                if !crate::github::token_from_env() && link(ui, RichText::new("Sign out").size(13.0), MUTED).clicked() {
+                    self.share_sign_out();
+                }
+                ui.label(RichText::new(format!("Signed in as {l}")).size(13.0).color(MUTED));
+            }
+            None => {
+                let r = link(ui, RichText::new("Sign in to GitHub…").size(13.0), ACCENT);
+                if r.on_hover_text("Needed to share cells, and to edit or delete your own").clicked() {
+                    self.share_sign_in_window(ctx);
+                }
+            }
+        }
     }
 
     /// Left side: search, filter buttons and the list of cells.
     pub(super) fn db_list_panel(&mut self, ctx: &egui::Context) {
-        egui::SidePanel::left("dblist").resizable(false).exact_width(300.0).show(ctx, |ui| {
-            ui.add_space(6.0);
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("Community database").size(17.0).strong());
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.add_enabled(!self.db.loading, egui::Button::new("⟲ Refresh").min_size(Vec2::new(80.0, 26.0))).clicked() {
-                        self.db_refresh(ctx);
-                    }
-                    if self.db.loading {
-                        ui.spinner();
-                    }
-                });
-            });
-            ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                let clear_w = if self.db.filter.is_empty() { 0.0 } else { 30.0 };
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.db.filter)
-                        .hint_text("Search – e.g. eneloop, 18650")
-                        .desired_width(ui.available_width() - clear_w),
-                );
-                if !self.db.filter.is_empty() && ui.small_button("✕").on_hover_text("Clear the search").clicked() {
-                    self.db.filter.clear();
-                }
-            });
-            let cells: &[DbCell] = self.db.index.as_ref().map_or(&[], |i| &i.cells);
-            let mut types: Vec<u8> = cells.iter().map(|c| c.batt_type).collect();
-            types.sort_unstable();
-            types.dedup();
-            let mut sizes: Vec<String> = cells.iter().map(|c| c.size.clone()).collect();
-            sizes.sort_by_key(|s| celldb::SIZES.iter().position(|x| x == s).unwrap_or(usize::MAX));
-            sizes.dedup();
-            if types.len() > 1 {
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
-                    for t in types {
-                        let on = self.db.type_sel == Some(t);
-                        if chip(ui, TYPE_NAMES[t.min(9) as usize], on) {
-                            self.db.type_sel = if on { None } else { Some(t) };
-                        }
-                    }
-                });
-            }
-            if sizes.len() > 1 {
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
-                    for s in sizes {
-                        let on = self.db.size_sel.as_deref() == Some(s.as_str());
-                        if chip(ui, &s, on) {
-                            self.db.size_sel = if on { None } else { Some(s) };
-                        }
-                    }
-                });
-            }
-            ui.add_space(4.0);
-
-            let words: Vec<String> = self.db.filter.split_whitespace().map(|w| w.to_lowercase()).collect();
-            let mut pick: Option<String> = None;
-            let list_h = (ui.available_height() - 66.0).max(120.0);
-            egui::Frame::default()
-                .fill(Color32::from_rgb(16, 17, 20))
-                .stroke(ui.style().visuals.widgets.noninteractive.bg_stroke)
-                .corner_radius(6.0)
-                .inner_margin(4.0)
-                .show(ui, |ui| {
-                    ui.set_min_size(Vec2::new(ui.available_width(), list_h));
-                    egui::ScrollArea::vertical().id_salt("dblistscroll").max_height(list_h).auto_shrink([false, false]).show(ui, |ui| {
-                        let cells: &[DbCell] = self.db.index.as_ref().map_or(&[], |i| &i.cells);
-                        let mut shown = 0;
-                        for c in cells {
-                            if !matches(c, &words, self.db.type_sel, self.db.size_sel.as_deref()) {
-                                continue;
-                            }
-                            shown += 1;
-                            if cell_row(ui, c, self.db.selected.as_deref() == Some(c.slug.as_str())).clicked() {
-                                pick = Some(c.slug.clone());
-                            }
-                        }
-                        let msg = if cells.is_empty() {
-                            Some(if self.db.loading { "Loading the community database…" } else { "No cells yet" })
-                        } else if shown == 0 {
-                            Some("No cell matches the search")
-                        } else {
-                            None
-                        };
-                        if let Some(m) = msg {
-                            ui.add_space(8.0);
-                            ui.vertical_centered(|ui| ui.label(RichText::new(m).color(Color32::GRAY)));
+        let w = if ctx.screen_rect().width() < 1100.0 { 250.0 } else { 290.0 };
+        egui::SidePanel::left("dblist")
+            .resizable(false)
+            .exact_width(w)
+            .show_separator_line(false)
+            .frame(egui::Frame::NONE.fill(BG).inner_margin(egui::Margin { left: 24, right: 16, top: 16, bottom: 16 }))
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Community database").size(16.0).strong());
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if self.db.loading {
+                            ui.spinner();
+                        } else if link(ui, "⟲ Refresh", MUTED).on_hover_text("Fetch the list again").clicked() {
+                            self.db_refresh(ctx);
                         }
                     });
                 });
-            if pick.is_some() {
-                self.db.selected = pick;
-            }
-            if let Some(e) = &self.db.error {
-                ui.add(egui::Label::new(RichText::new(e).small().color(C_TEMP)).wrap());
-            } else if let Some(i) = &self.db.index {
-                let mut t = format!("{} cells", i.cells.len());
-                if i.skipped > 0 {
-                    t += &format!(" ({} entries could not be read)", i.skipped);
+                ui.add_space(6.0);
+                search_field(ui, &mut self.db.filter, "Search brand, model, size", "Clear the search");
+                let cells: &[DbCell] = self.db.index.as_ref().map_or(&[], |i| &i.cells);
+                let mut types: Vec<u8> = cells.iter().map(|c| c.batt_type).collect();
+                types.sort_unstable();
+                types.dedup();
+                let mut sizes: Vec<String> = cells.iter().map(|c| c.size.clone()).collect();
+                sizes.sort_by_key(|s| celldb::SIZES.iter().position(|x| x == s).unwrap_or(usize::MAX));
+                sizes.dedup();
+                // One row of buttons: the sizes, then the battery types (each when there is a choice).
+                if sizes.len() > 1 || types.len() > 1 {
+                    ui.add_space(4.0);
+                    ui.horizontal_wrapped(|ui| {
+                        chip_spacing(ui);
+                        if sizes.len() > 1 {
+                            for s in sizes {
+                                let on = self.db.size_sel.as_deref() == Some(s.as_str());
+                                if chip(ui, &s, on) {
+                                    self.db.size_sel = if on { None } else { Some(s) };
+                                }
+                            }
+                        }
+                        if types.len() > 1 {
+                            for t in types {
+                                let on = self.db.type_sel == Some(t);
+                                if chip(ui, TYPE_NAMES[t.min(9) as usize], on) {
+                                    self.db.type_sel = if on { None } else { Some(t) };
+                                }
+                            }
+                        }
+                    });
                 }
-                ui.label(RichText::new(t).small().color(Color32::GRAY));
-            }
-            if ui.small_button("Open the database on GitHub").clicked() {
-                crate::firmware::open_url(&celldb::repo_web());
-            }
-            // GitHub sign-in: needed to share, and to edit or delete your own cells and programs.
-            ui.horizontal(|ui| match self.share.login.clone() {
-                Some(l) => {
-                    ui.label(RichText::new(format!("Signed in as {l}")).small().color(Color32::GRAY));
-                    if !crate::github::token_from_env() && ui.small_button("Sign out").clicked() {
-                        self.share_sign_out();
+                ui.add_space(8.0);
+
+                let words: Vec<String> = self.db.filter.split_whitespace().map(|w| w.to_lowercase()).collect();
+                let cells: &[DbCell] = self.db.index.as_ref().map_or(&[], |i| &i.cells);
+                let total = cells.len();
+                let shown = cells.iter().filter(|c| matches(c, &words, self.db.type_sel, self.db.size_sel.as_deref())).count();
+                // Under the list: how many cells, the link to GitHub, and an error.
+                egui::TopBottomPanel::bottom("db_bottom").show_separator_line(false).frame(egui::Frame::NONE).show_inside(ui, |ui| {
+                    ui.add_space(6.0);
+                    if let Some(e) = &self.db.error {
+                        ui.add(egui::Label::new(RichText::new(e).size(12.0).color(C_TEMP)).wrap());
                     }
-                }
-                None => {
-                    if ui.small_button("Sign in to GitHub…").on_hover_text("Needed to share cells, and to edit or delete your own").clicked() {
-                        self.share_sign_in_window(ctx);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing.x = 0.0;
+                        if let Some(i) = &self.db.index {
+                            let mut t = if shown == total { format!("{total} cells") } else { format!("{shown} of {total} cells") };
+                            if i.skipped > 0 {
+                                t += &format!(" ({} entries could not be read)", i.skipped);
+                            }
+                            ui.label(RichText::new(format!("{t} · ")).size(12.0).color(MUTED));
+                        }
+                        ui.spacing_mut().button_padding.x = 0.0;
+                        if link(ui, RichText::new("open on GitHub").size(12.0), ACCENT).on_hover_text("Open the community database on GitHub").clicked() {
+                            crate::firmware::open_url(&celldb::repo_web());
+                        }
+                    });
+                });
+
+                let mut pick: Option<String> = None;
+                egui::ScrollArea::vertical().id_salt("dblistscroll").auto_shrink([false, false]).show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = 2.0;
+                    for c in cells {
+                        if !matches(c, &words, self.db.type_sel, self.db.size_sel.as_deref()) {
+                            continue;
+                        }
+                        if cell_row(ui, c, self.db.selected.as_deref() == Some(c.slug.as_str())).clicked() {
+                            pick = Some(c.slug.clone());
+                        }
                     }
+                    let msg = if cells.is_empty() {
+                        Some(if self.db.loading { "Loading the community database…" } else { "No cells yet" })
+                    } else if shown == 0 {
+                        Some("No cell matches the search")
+                    } else {
+                        None
+                    };
+                    if let Some(m) = msg {
+                        ui.add_space(8.0);
+                        ui.vertical_centered(|ui| ui.label(RichText::new(m).color(MUTED)));
+                    }
+                });
+                if pick.is_some() {
+                    self.db.selected = pick;
                 }
             });
-        });
     }
 
-    /// Right side: the chosen cell with photos, details and its programs.
+    /// Right side: the chosen cell with photos, details and its programs; the warning stays
+    /// in view at the bottom.
     pub(super) fn db_detail(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
+        egui::TopBottomPanel::bottom("db_warning")
+            .show_separator_line(false)
+            .frame(egui::Frame::NONE.inner_margin(egui::Margin { top: 10, ..Default::default() }))
+            .show_inside(ui, |ui| {
+                ui.add(
+                    egui::Label::new(
+                        RichText::new("⚠ This community database is filled by users and nobody checks it. Always compare a program with the label on the cell before you charge.")
+                            .size(13.0)
+                            .color(WARN),
+                    )
+                    .wrap(),
+                );
+            });
         let cell = self
             .db
             .selected
@@ -338,11 +331,11 @@ impl App {
             .cloned();
         let Some(c) = cell else {
             let text = if self.db.loading { "Loading the community database…" } else { "Pick a cell on the left." };
-            ui.label(RichText::new(text).color(Color32::GRAY));
+            ui.label(RichText::new(text).color(MUTED));
             if let (Some(e), None) = (&self.db.error, &self.db.index) {
                 ui.add_space(6.0);
                 ui.colored_label(C_TEMP, e);
-                ui.label(RichText::new("The list needs an internet connection the first time.").small().color(Color32::GRAY));
+                ui.label(RichText::new("The list needs an internet connection the first time.").small().color(MUTED));
             }
             return;
         };
@@ -357,60 +350,69 @@ impl App {
         let login = self.share.login.clone();
         let own = |by: &str| login.as_deref().map_or(false, |l| by.eq_ignore_ascii_case(l));
         let mut act: Option<Own> = None;
+        let mut toggle: Option<usize> = None;
         egui::ScrollArea::vertical().id_salt("dbdetail").auto_shrink([false, false]).show(ui, |ui| {
-            card(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new(format!("{} {}", c.brand, c.model)).size(20.0).strong());
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.button("Report").on_hover_text("Open a new issue on GitHub about this cell (wrong data, bad photo, unsafe program)").clicked() {
-                            crate::firmware::open_url(&format!(
-                                "{}/issues/new?title=Report%20{}&body=Cell%3A%20{}%0A%0AWhat%20is%20wrong%3F%0A",
-                                celldb::repo_web(),
-                                c.slug,
-                                c.slug
-                            ));
+            ui.spacing_mut().item_spacing.y = 10.0;
+            // Title and details on the left, the links on the right.
+            ui.horizontal_top(|ui| {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
+                    ui.spacing_mut().item_spacing.x = 14.0;
+                    if link(ui, "Report", MUTED).on_hover_text("Open a new issue on GitHub about this cell (wrong data, bad photo, unsafe program)").clicked() {
+                        crate::firmware::open_url(&format!(
+                            "{}/issues/new?title=Report%20{}&body=Cell%3A%20{}%0A%0AWhat%20is%20wrong%3F%0A",
+                            celldb::repo_web(),
+                            c.slug,
+                            c.slug
+                        ));
+                    }
+                    if link(ui, "View on GitHub", MUTED).on_hover_text("Open this cell's folder in the community database on GitHub").clicked() {
+                        crate::firmware::open_url(&format!("{}/tree/main/cells/{}", celldb::repo_web(), c.slug));
+                    }
+                    if own(&c.submitted_by) {
+                        let others = c.programs.iter().any(|p| !own(&p.by));
+                        let del = ui
+                            .add_enabled_ui(!others, |ui| link(ui, "Delete", MUTED))
+                            .inner
+                            .on_hover_text("Take this cell out of the community database (with a pull request)")
+                            .on_disabled_hover_text("Programs of others are in this cell, so it cannot be deleted");
+                        if del.clicked() {
+                            act = Some(Own::DeleteCell);
                         }
-                        if ui.button("View on GitHub").on_hover_text("Open this cell's folder in the community database on GitHub").clicked() {
-                            crate::firmware::open_url(&format!("{}/tree/main/cells/{}", celldb::repo_web(), c.slug));
+                        if link(ui, "Edit", MUTED).on_hover_text("Change the cell's details or photos").clicked() {
+                            act = Some(Own::EditCell);
                         }
-                        if own(&c.submitted_by) {
-                            let others = c.programs.iter().any(|p| !own(&p.by));
-                            let del = ui
-                                .add_enabled(!others, egui::Button::new(RichText::new("Delete").color(C_TEMP)))
-                                .on_hover_text("Take this cell out of the community database (with a pull request)")
-                                .on_disabled_hover_text("Programs of others are in this cell, so it cannot be deleted");
-                            if del.clicked() {
-                                act = Some(Own::DeleteCell);
-                            }
-                            if ui.button("Edit").on_hover_text("Change the cell's details or photos").clicked() {
-                                act = Some(Own::EditCell);
-                            }
+                    }
+                    ui.add_space(16.0);
+                    ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
+                        ui.spacing_mut().item_spacing.y = 4.0;
+                        ui.add(egui::Label::new(RichText::new(format!("{} {}", c.brand, c.model)).size(22.0).strong()).wrap());
+                        ui.label(
+                            RichText::new(format!(
+                                "{} · {} · {} mAh · shared by {}",
+                                c.size,
+                                TYPE_NAMES[c.batt_type.min(9) as usize],
+                                c.capacity_mah,
+                                c.submitted_by
+                            ))
+                            .color(MUTED),
+                        );
+                        if !c.note.is_empty() {
+                            ui.add(egui::Label::new(RichText::new(&c.note).color(MUTED)).wrap());
                         }
                     });
                 });
-                ui.label(
-                    RichText::new(format!(
-                        "{} · {} · {} mAh · shared by {}",
-                        c.size,
-                        TYPE_NAMES[c.batt_type.min(9) as usize],
-                        c.capacity_mah,
-                        c.submitted_by
-                    ))
-                    .color(Color32::LIGHT_GRAY),
-                );
-                if !c.note.is_empty() {
-                    ui.add(egui::Label::new(RichText::new(&c.note).color(Color32::GRAY)).wrap());
-                }
-                ui.add_space(6.0);
+            });
+            if !c.photos.is_empty() {
                 ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(10.0, 10.0);
                     for p in &c.photos {
                         let key = format!("{}/{p}", c.slug);
                         match self.db.photos.get(&key) {
                             Some(Photo::Ready(tex)) => {
                                 let s = tex.size_vec2();
-                                let size = Vec2::new(s.x * 120.0 / s.y.max(1.0), 120.0);
+                                let size = Vec2::new((s.x * 150.0 / s.y.max(1.0)).min(300.0), 150.0);
                                 let img = egui::Image::from_texture(egui::load::SizedTexture::new(tex.id(), size))
-                                    .corner_radius(4.0)
+                                    .corner_radius(10.0)
                                     .sense(egui::Sense::click());
                                 if ui.add(img).on_hover_text("Click for a larger view").on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                                     self.db.big = Some(key);
@@ -420,85 +422,107 @@ impl App {
                                 ui.label(RichText::new(format!("Photo failed: {e}")).small().color(C_TEMP));
                             }
                             _ => {
-                                ui.add_sized(Vec2::new(120.0, 120.0), egui::Spinner::new());
+                                let (r, _) = ui.allocate_exact_size(Vec2::new(200.0, 150.0), egui::Sense::hover());
+                                ui.painter().rect_filled(r, 10.0, FIELD);
+                                egui::Spinner::new().paint_at(ui, egui::Rect::from_center_size(r.center(), Vec2::splat(20.0)));
                             }
                         }
                     }
                 });
-            });
-            ui.add_space(8.0);
-            ui.label(RichText::new(format!("Programs ({})", c.programs.len())).size(17.0).strong());
-            ui.add_space(4.0);
+            }
+            // The programs: the first one open, the others closed until "Show settings".
             for (k, p) in c.programs.iter().enumerate() {
+                let open = (k == 0) != self.db.toggled.contains(&(c.slug.clone(), k));
                 let in_lib = in_library(&self.lib, &p.program).is_some();
-                card(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new(&p.name).size(15.0).strong());
-                        ui.label(RichText::new(format!("by {}", p.by)).color(Color32::GRAY));
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if own(&p.by) {
-                                // A cell needs a program: deleting the only one deletes the cell (if it is yours).
-                                let only = c.programs.len() <= 1;
-                                let hint = if only {
-                                    "This is the cell's only program, so the whole cell is deleted"
-                                } else {
-                                    "Take this program out of the community database (with a pull request)"
-                                };
-                                let del = ui
-                                    .add_enabled(!only || own(&c.submitted_by), egui::Button::new(RichText::new("Delete").color(C_TEMP)))
-                                    .on_hover_text(hint)
-                                    .on_disabled_hover_text("A cell needs at least one program");
-                                if del.clicked() {
-                                    act = Some(Own::DeleteProgram(k));
+                egui::Frame::NONE
+                    .fill(SURFACE)
+                    .corner_radius(12.0)
+                    .inner_margin(egui::Margin::symmetric(20, if open { 18 } else { 16 }))
+                    .show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        ui.spacing_mut().item_spacing.y = 6.0;
+                        ui.horizontal(|ui| {
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                ui.spacing_mut().item_spacing.x = 14.0;
+                                if c.programs.len() > 1 && link(ui, if open { "Hide settings" } else { "Show settings" }, ACCENT).clicked() {
+                                    toggle = Some(k);
                                 }
-                                if ui.button("Edit").on_hover_text("Change the name, note or settings").clicked() {
-                                    act = Some(Own::EditProgram(k));
+                                if own(&p.by) {
+                                    // A cell needs a program: deleting the only one deletes the cell (if it is yours).
+                                    let only = c.programs.len() <= 1;
+                                    let hint = if only {
+                                        "This is the cell's only program, so the whole cell is deleted"
+                                    } else {
+                                        "Take this program out of the community database (with a pull request)"
+                                    };
+                                    let del = ui
+                                        .add_enabled_ui(!only || own(&c.submitted_by), |ui| link(ui, "Delete", MUTED))
+                                        .inner
+                                        .on_hover_text(hint)
+                                        .on_disabled_hover_text("A cell needs at least one program");
+                                    if del.clicked() {
+                                        act = Some(Own::DeleteProgram(k));
+                                    }
+                                    if link(ui, "Edit", MUTED).on_hover_text("Change the name, note or settings").clicked() {
+                                        act = Some(Own::EditProgram(k));
+                                    }
+                                }
+                                ui.add_space(12.0);
+                                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                                    ui.spacing_mut().item_spacing.x = 10.0;
+                                    ui.label(RichText::new(&p.name).size(16.0).strong());
+                                    let sub = if open { format!("by {}", p.by) } else { format!("by {} · {}", p.by, short_summary(&p.program)) };
+                                    ui.add(egui::Label::new(RichText::new(sub).color(MUTED)).truncate());
+                                });
+                            });
+                        });
+                        if !open {
+                            return;
+                        }
+                        if !p.note.is_empty() {
+                            ui.add(egui::Label::new(RichText::new(&p.note).color(MUTED)).wrap());
+                        }
+                        value_rows(ui, &program_rows(&p.program));
+                        warning_lines(ui, &safety::check_program(&p.program, None, &self.app_settings.safety));
+                        ui.add_space(6.0);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
+                            ui.spacing_mut().button_padding = Vec2::new(20.0, 10.0);
+                            let add = if in_lib {
+                                egui::Button::new(RichText::new("In your library").color(MUTED)).fill(SELECTED)
+                            } else {
+                                egui::Button::new(RichText::new("Add to my library").color(ON_ACCENT)).fill(ACCENT)
+                            };
+                            let r = ui
+                                .add_enabled(!in_lib, add)
+                                .on_hover_text("Copy this program to your library, marked unchecked until you compare it with your cell")
+                                .on_disabled_hover_text("A program with exactly these settings is in your library already");
+                            if r.clicked() {
+                                self.db.add = Some((c.slug.clone(), k, None));
+                            }
+                            ui.add_space(16.0);
+                            ui.label(RichText::new("or put in").color(MUTED));
+                            ui.spacing_mut().button_padding = Vec2::new(16.0, 10.0);
+                            for s in 0..4 {
+                                let b = egui::Button::new(format!("Slot {}", s + 1)).fill(SELECTED);
+                                let hint = format!(
+                                    "Put this program in slot {} (and in your library). It is not sent yet: that happens with Send or Start.",
+                                    s + 1
+                                );
+                                if ui.add(b).on_hover_text(hint).clicked() {
+                                    self.db.add = Some((c.slug.clone(), k, Some(s)));
                                 }
                             }
                         });
                     });
-                    if !p.note.is_empty() {
-                        ui.add(egui::Label::new(RichText::new(&p.note).color(Color32::GRAY)).wrap());
-                    }
-                    egui::Grid::new(("dbprog", &c.slug, k)).num_columns(2).spacing([16.0, 3.0]).show(ui, |ui| {
-                        for (label, value) in program_rows(&p.program) {
-                            ui.label(RichText::new(label).color(Color32::LIGHT_GRAY));
-                            ui.label(RichText::new(value).monospace());
-                            ui.end_row();
-                        }
-                    });
-                    warning_lines(ui, &safety::check_program(&p.program, None, &self.app_settings.safety));
-                    ui.add_space(6.0);
-                    ui.horizontal_wrapped(|ui| {
-                        let add = if in_lib {
-                            egui::Button::new(RichText::new("In your library").size(15.0))
-                        } else {
-                            egui::Button::new(RichText::new("Add to my library").size(15.0).strong().color(Color32::BLACK)).fill(ACCENT)
-                        };
-                        let r = ui
-                            .add_enabled(!in_lib, add.min_size(Vec2::new(170.0, 32.0)))
-                            .on_hover_text("Copy this program to your library, marked unchecked until you compare it with your cell")
-                            .on_disabled_hover_text("A program with exactly these settings is in your library already");
-                        if r.clicked() {
-                            self.db.add = Some((c.slug.clone(), k, None));
-                        }
-                        ui.add_space(16.0);
-                        ui.label(RichText::new("Put in a slot:").size(15.0));
-                        for s in 0..4 {
-                            let b = egui::Button::new(RichText::new(format!("Slot {}", s + 1)).size(15.0)).min_size(Vec2::new(76.0, 32.0));
-                            let hint = format!(
-                                "Put this program in slot {} (and in your library). It is not sent yet: that happens with Send or Start.",
-                                s + 1
-                            );
-                            if ui.add(b).on_hover_text(hint).clicked() {
-                                self.db.add = Some((c.slug.clone(), k, Some(s)));
-                            }
-                        }
-                    });
-                });
-                ui.add_space(6.0);
             }
         });
+        if let Some(k) = toggle {
+            let key = (c.slug.clone(), k);
+            if !self.db.toggled.remove(&key) {
+                self.db.toggled.insert(key);
+            }
+        }
         match act {
             Some(Own::EditCell) => self.share_edit_cell(&ctx, &c),
             Some(Own::DeleteCell) => self.share_delete(&ctx, &c, None),
@@ -565,14 +589,14 @@ impl App {
                     egui::Label::new(
                         RichText::new("It is also added to your library. Nothing is sent to the charger yet: that happens with Send or Start.")
                             .size(12.5)
-                            .color(Color32::GRAY),
+                            .color(MUTED),
                     )
                     .wrap(),
                 );
             }
             ui.add_space(8.0);
             ui.horizontal(|ui| {
-                if ui.add(egui::Button::new(RichText::new(ok.as_str()).color(Color32::WHITE)).fill(Color32::from_rgb(40, 150, 80))).clicked() {
+                if ui.add(go_button(ok.as_str())).clicked() {
                     go = true;
                 }
                 if ui.button("Cancel").clicked() {
