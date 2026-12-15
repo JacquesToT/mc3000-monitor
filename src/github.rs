@@ -11,7 +11,7 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 /// Client ID of the OAuth app (not a secret). `REPLACE_ME`: signing in is not set up in this build.
-pub const CLIENT_ID: &str = "REPLACE_ME";
+pub const CLIENT_ID: &str = "Ov23liohCkwOK9xHjerq";
 /// The database repository; `MC3000_CELLS_REPO` (`owner/name`) replaces it for testing.
 pub const REPO: &str = "JacquesToT/mc3000-cells";
 const API: &str = "https://api.github.com";

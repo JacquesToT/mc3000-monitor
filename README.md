@@ -27,6 +27,8 @@ A native macOS app for the **SkyRC MC3000** universal battery charger. It shows 
 |---|---|---|
 | ![Slot detail](docs/screenshots/slot-detail.png) | ![Programs](docs/screenshots/programs.png) | ![Charger](docs/screenshots/charger.png) |
 
+![Database](docs/screenshots/database.png)
+
 ## Install
 
 Download the latest `.dmg` from [Releases](../../releases), open it and drag **MC3000 Monitor** to Applications.
