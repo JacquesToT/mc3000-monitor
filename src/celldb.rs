@@ -186,6 +186,16 @@ pub fn spawn_photo(tx: Sender<Msg>, ctx: egui::Context, slug: String, photo: Str
     });
 }
 
+/// The saved copy of a photo of a cell, when it has been fetched (the Community tab fetches
+/// every photo of the cell it shows).
+pub fn cached_photo(slug: &str, photo: &str) -> Option<PathBuf> {
+    if !safe_slug(slug) || !safe_photo(photo) {
+        return None;
+    }
+    let file = cache_dir().join("photos").join(slug).join(photo.trim_start_matches("photos/"));
+    file.is_file().then_some(file)
+}
+
 fn photo_image(slug: &str, photo: &str) -> Result<egui::ColorImage, String> {
     if !safe_slug(slug) || !safe_photo(photo) {
         return Err("Unusable photo name".into());

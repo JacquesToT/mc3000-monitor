@@ -155,6 +155,8 @@ pub struct App {
     libphoto: libphoto::LibPhotos,
     log: Vec<String>,
     toast: Option<(String, f64)>,
+    /// The file dialog that is open (if any) and what to do with its result.
+    picking: Option<(Receiver<Option<Vec<PathBuf>>>, Pick)>,
     show_log: bool,
     // Claude photo reader
     api_key: String,
@@ -186,7 +188,84 @@ pub struct App {
     shot_requested: bool,
 }
 
+/// What a file dialog is for; the follow-up runs in a later frame (see `App::pick`).
+enum Pick {
+    /// Photos for the Claude window.
+    RecPhotos,
+    /// A photo to replace `old` in library program `i` (named `name`).
+    LibReplace { i: usize, name: String, old: String },
+    /// Photos to add to library program `i` (named `name`).
+    LibAdd { i: usize, name: String },
+    /// Photos for the share window.
+    SharePhotos,
+    /// A photo to replace photo `k` of the share window.
+    ShareReplace(usize),
+    Csv,
+    ImportLib,
+    ExportLib,
+}
+
+#[derive(Clone, Copy)]
+enum PickMode {
+    One,
+    Many,
+    Save,
+}
+
 impl App {
+    /// Opens a file dialog without blocking `update`: a synchronous dialog spins a nested run
+    /// loop inside winit's event handler, which can abort the app. The result arrives in
+    /// `pick_poll`. Does nothing while a dialog is already open.
+    fn pick(&mut self, ctx: &egui::Context, dialog: rfd::AsyncFileDialog, mode: PickMode, what: Pick) {
+        if self.picking.is_some() {
+            return;
+        }
+        let (tx, rx) = channel();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let r = futures::executor::block_on(async {
+                match mode {
+                    PickMode::One => dialog.pick_file().await.map(|h| vec![h.path().to_path_buf()]),
+                    PickMode::Many => dialog.pick_files().await.map(|v| v.iter().map(|h| h.path().to_path_buf()).collect()),
+                    PickMode::Save => dialog.save_file().await.map(|h| vec![h.path().to_path_buf()]),
+                }
+            });
+            let _ = tx.send(r);
+            ctx.request_repaint();
+        });
+        self.picking = Some((rx, what));
+    }
+
+    /// Picks up the result of the open file dialog; a cancelled dialog does nothing.
+    fn pick_poll(&mut self, ctx: &egui::Context) {
+        let Some((rx, _)) = &self.picking else { return };
+        let r = match rx.try_recv() {
+            Ok(r) => r,
+            Err(std::sync::mpsc::TryRecvError::Empty) => return,
+            Err(_) => None,
+        };
+        let Some((_, what)) = self.picking.take() else { return };
+        let Some(mut paths) = r.filter(|p| !p.is_empty()) else { return };
+        match what {
+            Pick::RecPhotos => self.rec_add_photos(ctx, paths),
+            Pick::LibAdd { i, name } => {
+                if self.lib.programs.get(i).map_or(false, |p| p.name == name) {
+                    self.lib_photo_add(ctx, i, paths);
+                }
+            }
+            Pick::LibReplace { i, name, old } => {
+                if self.lib.programs.get(i).map_or(false, |p| p.name == name && p.photos.contains(&old)) {
+                    self.lib_photo_spawn(ctx, i, paths.remove(0), libphoto::Place::Instead(old));
+                }
+            }
+            Pick::SharePhotos => self.share_add_photos(ctx, paths),
+            Pick::ShareReplace(k) => self.share_replace_photo(ctx, k, paths.remove(0)),
+            Pick::Csv => self.write_csv(ctx, paths.remove(0)),
+            Pick::ImportLib => self.import_lib(ctx, paths.remove(0)),
+            Pick::ExportLib => self.export_lib(ctx, paths.remove(0)),
+        }
+    }
+
     pub fn new(cc: &eframe::CreationContext<'_>, shot_path: Option<PathBuf>) -> Self {
         cc.egui_ctx.set_fonts(fonts());
         let mut style = (*cc.egui_ctx.style()).clone();
@@ -250,6 +329,7 @@ impl App {
             libphoto: Default::default(),
             log: Vec::new(),
             toast: None,
+            picking: None,
             show_log: false,
             key_saved: key.is_some(),
             api_key: key.unwrap_or_default(),
@@ -1851,13 +1931,11 @@ impl App {
     }
 
     fn export_csv(&mut self, ctx: &egui::Context) {
-        let Some(path) = rfd::FileDialog::new()
-            .set_file_name("mc3000-readings.csv")
-            .add_filter("CSV", &["csv"])
-            .save_file()
-        else {
-            return;
-        };
+        let dialog = rfd::AsyncFileDialog::new().set_file_name("mc3000-readings.csv").add_filter("CSV", &["csv"]);
+        self.pick(ctx, dialog, PickMode::Save, Pick::Csv);
+    }
+
+    fn write_csv(&mut self, ctx: &egui::Context, path: PathBuf) {
         let mut out = String::from("Slot;Time (s);Voltage (V);Current (A);Capacity (mAh);Temp (C)\n");
         for (i, s) in self.slots.iter().enumerate() {
             for p in &s.history {
@@ -2117,15 +2195,15 @@ impl App {
                     self.say(ctx, "Put in the slot – it is sent when the charger is connected and you click Send or Start");
                 }
             }
-            LibAction::Import => self.import_lib(ctx),
-            LibAction::Export => self.export_lib(ctx),
+            LibAction::Import => self.pick(ctx, rfd::AsyncFileDialog::new().add_filter("Programs", &["json"]), PickMode::One, Pick::ImportLib),
+            LibAction::Export => {
+                let dialog = rfd::AsyncFileDialog::new().set_file_name("mc3000-programs.json").add_filter("Programs", &["json"]);
+                self.pick(ctx, dialog, PickMode::Save, Pick::ExportLib);
+            }
         }
     }
 
-    fn import_lib(&mut self, ctx: &egui::Context) {
-        let Some(path) = rfd::FileDialog::new().add_filter("Programs", &["json"]).pick_file() else {
-            return;
-        };
+    fn import_lib(&mut self, ctx: &egui::Context, path: PathBuf) {
         let parsed = std::fs::read_to_string(&path)
             .map_err(|e| e.to_string())
             .and_then(|s| serde_json::from_str::<Library>(&s).map_err(|e| e.to_string()));
@@ -2146,14 +2224,7 @@ impl App {
         }
     }
 
-    fn export_lib(&mut self, ctx: &egui::Context) {
-        let Some(path) = rfd::FileDialog::new()
-            .set_file_name("mc3000-programs.json")
-            .add_filter("Programs", &["json"])
-            .save_file()
-        else {
-            return;
-        };
+    fn export_lib(&mut self, ctx: &egui::Context, path: PathBuf) {
         let r = serde_json::to_string_pretty(&self.lib.for_export()).map_err(|e| e.to_string()).and_then(|s| std::fs::write(path, s).map_err(|e| e.to_string()));
         match r {
             Ok(_) => self.say(ctx, "Programs exported"),
@@ -3757,6 +3828,7 @@ impl eframe::App for App {
         self.share_poll(ctx);
         self.lib_photos_poll(ctx);
         self.rec_poll(ctx);
+        self.pick_poll(ctx);
 
         self.top_bar(ctx);
         self.alarm_bar(ctx);

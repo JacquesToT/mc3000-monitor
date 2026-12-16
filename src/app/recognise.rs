@@ -3,7 +3,7 @@
 
 use super::libphoto::cover_uv;
 use super::share::{prepare_photo, thumbnail, PHOTO_EXT};
-use super::{dashed_rect, go_button, link, semibold, App, Tab, ACCENT, CHIP_ON, C_TEMP, DASH_ADD, FIELD, MUTED, READY_FG, TEXT, WARN, WRONG_FG};
+use super::{Pick, PickMode, dashed_rect, go_button, link, semibold, App, Tab, ACCENT, CHIP_ON, C_TEMP, DASH_ADD, FIELD, MUTED, READY_FG, TEXT, WARN, WRONG_FG};
 use crate::claude::{self, CellReading};
 use crate::library::{Saved, MAX_PHOTOS};
 use crate::protocol::Program;
@@ -422,9 +422,7 @@ impl App {
                     self.key_saved = false;
                 }
                 Act::Choose => {
-                    if let Some(paths) = rfd::FileDialog::new().add_filter("Photo", &PHOTO_EXT).pick_files() {
-                        self.rec_add_photos(ctx, paths);
-                    }
+                    self.pick(ctx, rfd::AsyncFileDialog::new().add_filter("Photo", &PHOTO_EXT), PickMode::Many, Pick::RecPhotos);
                 }
                 Act::Remove(k) => {
                     if k < self.rec.photos.len() && !self.rec.busy {

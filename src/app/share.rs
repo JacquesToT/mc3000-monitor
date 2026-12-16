@@ -2,7 +2,7 @@
 //! submissions there. Every change is one pull request: the database's check merges it, or
 //! closes it with its reasons, which this window shows.
 
-use super::{card, danger_button, go_button, program_rows, semibold, warning_lines, App, ACCENT, C_TEMP, FIELD, MUTED, READY_FG, WARN};
+use super::{Pick, PickMode, card, danger_button, go_button, program_rows, semibold, warning_lines, App, ACCENT, C_TEMP, FIELD, MUTED, READY_FG, WARN};
 use crate::celldb::{DbCell, SIZES};
 use crate::github::{self, Change, Content, Fail, PrState};
 use crate::library::{Library, Saved};
@@ -1372,6 +1372,15 @@ impl App {
         self.share.form.as_ref().map_or(false, |f| f.with_cell_fields() && !f.run.busy)
     }
 
+    /// Puts `path` in the place of photo `k` of the window (dropped when the window or photo is gone).
+    pub(super) fn share_replace_photo(&mut self, ctx: &egui::Context, k: usize, path: PathBuf) {
+        let job = match self.share.form.as_mut() {
+            Some(f) => replace_photo(f, k, path, &mut self.share.next_id),
+            None => None,
+        };
+        self.share_read(ctx, job.into_iter().collect(), photo_ready);
+    }
+
     pub(super) fn share_add_photos(&mut self, ctx: &egui::Context, paths: Vec<PathBuf>) {
         self.share_photos(ctx, paths, photo_ready);
     }
@@ -1651,19 +1660,11 @@ impl App {
                 Act::CancelSignIn => self.share.cancel.store(true, Ordering::Relaxed),
                 Act::SignOut => self.share_sign_out(),
                 Act::ChoosePhotos => {
-                    if let Some(paths) = rfd::FileDialog::new().add_filter("Photo", &PHOTO_EXT).pick_files() {
-                        self.share_add_photos(ctx, paths);
-                    }
+                    self.pick(ctx, rfd::AsyncFileDialog::new().add_filter("Photo", &PHOTO_EXT), PickMode::Many, Pick::SharePhotos);
                 }
                 Act::ReplacePhoto(k) => {
                     // Only the window's list changes; the library keeps its own photos.
-                    if let Some(path) = rfd::FileDialog::new().add_filter("Photo", &PHOTO_EXT).pick_file() {
-                        let job = match self.share.form.as_mut() {
-                            Some(f) => replace_photo(f, k, path, &mut self.share.next_id),
-                            None => None,
-                        };
-                        self.share_read(ctx, job.into_iter().collect(), photo_ready);
-                    }
+                    self.pick(ctx, rfd::AsyncFileDialog::new().add_filter("Photo", &PHOTO_EXT), PickMode::One, Pick::ShareReplace(k));
                 }
                 Act::Send => self.share_send(ctx),
                 Act::OpenUrl(u) => {

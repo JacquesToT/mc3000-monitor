@@ -2,7 +2,7 @@
 //! copies in the app's data folder (the originals are left alone).
 
 use super::share::{prepare_photo, thumbnail, PHOTO_EXT};
-use super::{dashed_rect, App, C_TEMP, DASH_ADD, FIELD, MUTED, TEXT};
+use super::{Pick, PickMode, dashed_rect, App, C_TEMP, DASH_ADD, FIELD, MUTED, TEXT};
 use crate::library::{self, MAX_PHOTOS};
 use eframe::egui::{self, Color32, Pos2, RichText, Stroke, Vec2};
 use std::collections::HashMap;
@@ -17,7 +17,7 @@ enum Msg {
 }
 
 /// Where a new photo goes in the program's list.
-enum Place {
+pub(super) enum Place {
     Last,
     /// In the place of this photo.
     Instead(String),
@@ -89,7 +89,7 @@ impl App {
     }
 
     /// Makes `path` ready in a thread and puts it in library program `i` at `place`.
-    fn lib_photo_spawn(&mut self, ctx: &egui::Context, i: usize, path: PathBuf, place: Place) {
+    pub(super) fn lib_photo_spawn(&mut self, ctx: &egui::Context, i: usize, path: PathBuf, place: Place) {
         let Some(prog) = self.lib.programs.get(i).map(|s| s.name.clone()) else { return };
         match place {
             Place::Instead(_) => self.libphoto.replacing += 1,
@@ -291,14 +291,12 @@ impl App {
             self.save_lib(&ctx);
         }
         if let Some(old) = replace.and_then(|k| photos.get(k)) {
-            if let Some(path) = rfd::FileDialog::new().add_filter("Photo", &PHOTO_EXT).pick_file() {
-                self.lib_photo_spawn(&ctx, i, path, Place::Instead(old.clone()));
-            }
+            let what = Pick::LibReplace { i, name: self.lib.programs[i].name.clone(), old: old.clone() };
+            self.pick(&ctx, rfd::AsyncFileDialog::new().add_filter("Photo", &PHOTO_EXT), PickMode::One, what);
         }
         if choose {
-            if let Some(paths) = rfd::FileDialog::new().add_filter("Photo", &PHOTO_EXT).pick_files() {
-                self.lib_photo_add(&ctx, i, paths);
-            }
+            let what = Pick::LibAdd { i, name: self.lib.programs[i].name.clone() };
+            self.pick(&ctx, rfd::AsyncFileDialog::new().add_filter("Photo", &PHOTO_EXT), PickMode::Many, what);
         }
     }
 

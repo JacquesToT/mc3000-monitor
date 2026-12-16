@@ -637,7 +637,13 @@ impl App {
         if !go {
             return;
         }
-        if add_to_library(&mut self.lib, &c, &p).1 {
+        let (idx, added) = add_to_library(&mut self.lib, &c, &p);
+        // The photos of the cell come along (also to a program that was in the library without any).
+        if self.lib.programs.get(idx).map_or(false, |s| s.photos.is_empty()) {
+            let photos: Vec<std::path::PathBuf> = c.photos.iter().filter_map(|f| celldb::cached_photo(&c.slug, f)).collect();
+            self.lib_photo_add(ctx, idx, photos);
+        }
+        if added {
             self.save_lib(ctx);
             if slot.is_none() {
                 self.say(ctx, "Added to the library – marked unchecked until you mark it as checked");
