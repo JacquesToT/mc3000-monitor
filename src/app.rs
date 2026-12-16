@@ -147,6 +147,8 @@ pub struct App {
     version: Option<(String, String)>,
     confirm_reset: Option<usize>,
     confirm: Option<Confirm>,
+    /// The charger is released for SkyRC's firmware tool (see `firmware_window`).
+    fw_update: bool,
     app_settings: AppSettings,
     alarms: safety::AlarmState,
     /// Set when an alarm stopped all slots automatically (shown in the alarm bar).
@@ -236,6 +238,7 @@ impl App {
             version: None,
             confirm_reset: None,
             confirm: None,
+            fw_update: false,
             app_settings: AppSettings::load(),
             alarms: Default::default(),
             auto_stopped: false,
@@ -705,6 +708,51 @@ impl App {
         }
     }
 
+    /// Shown while the charger is released for SkyRC's firmware tool. That tool needs the
+    /// charger for itself: while this app holds the USB connection it does not find it.
+    fn firmware_window(&mut self, ctx: &egui::Context) {
+        if !self.fw_update {
+            return;
+        }
+        let (mut quit, mut back) = (false, false);
+        egui::Window::new("Updating the charger's firmware")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .show(ctx, |ui| {
+                ui.set_max_width(480.0);
+                ui.label("MC3000 Monitor has let go of the charger, so SkyRC's MC3000 Firmware Update tool can reach it.");
+                ui.add_space(6.0);
+                ui.label(RichText::new("It is best to quit MC3000 Monitor before you update.").font(semibold(14.0)));
+                ui.add(egui::Label::new(RichText::new("The update tool needs the charger for itself. With this app closed nothing can get in its way, and an update that is interrupted can leave the charger unusable.").color(MUTED)).wrap());
+                ui.add_space(6.0);
+                for step in [
+                    "1. Stop all slots and take the batteries out.",
+                    "2. Connect the charger with the USB cable (a firmware update does not work over Bluetooth).",
+                    "3. Quit MC3000 Monitor, open the update tool and follow its steps.",
+                    "4. Do not unplug the charger until the tool says it is done. Then open MC3000 Monitor again.",
+                ] {
+                    ui.add(egui::Label::new(step).wrap());
+                }
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    if ui.add(go_button("Quit MC3000 Monitor")).clicked() {
+                        quit = true;
+                    }
+                    if ui.button("Keep it open – reconnect when I am done").clicked() {
+                        back = true;
+                    }
+                });
+            });
+        if quit {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+        if back {
+            self.fw_update = false;
+            self.send(Cmd::Pause(false));
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn draw_confirm(
         &mut self,
@@ -788,7 +836,9 @@ impl App {
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = 8.0;
-                        let (dot, txt) = if self.connected {
+                        let (dot, txt) = if self.fw_update {
+                            (WARN, "Released for firmware update")
+                        } else if self.connected {
                             (ONLINE, "Connected via USB")
                         } else if self.ble.is_some() {
                             (ONLINE, "Connected via Bluetooth")
@@ -1057,7 +1107,8 @@ impl App {
             "Not connected".to_string()
         };
         let (fw, hw) = self.version.clone().unwrap_or(("—".into(), "—".into()));
-        let latest = &self.fw_latest;
+        let latest = self.fw_latest.clone();
+        let latest = &latest;
         let src = if latest.online { "skyrc.com" } else { "known on 7 Dec 2026" };
         egui::Grid::new("device").num_columns(2).spacing([12.0, 6.0]).min_col_width(150.0).show(ui, |ui| {
             for (k, v) in [
@@ -1088,8 +1139,8 @@ impl App {
                 ui.label(RichText::new(format!("⬆ Update available: V{}", latest.version)).color(ACCENT).strong());
                 ui.label(
                     RichText::new(
-                        "Update with SkyRC's own MC3000 Firmware Update tool: connect the charger with USB, close this app, \
-                         run the tool and follow its steps. This app does not write firmware itself.",
+                        "Update with SkyRC's own MC3000 Firmware Update tool over USB. That tool cannot reach the charger while \
+                         this app is connected to it: quit this app first (best), or release the charger below. This app does not write firmware itself.",
                     )
                     .color(MUTED),
                 );
@@ -1103,9 +1154,15 @@ impl App {
             let button = |t: &str| egui::Button::new(t).wrap_mode(egui::TextWrapMode::Extend);
             if ui.add(button("Download updater (macOS)")).on_hover_text(latest.mac_url.as_str()).clicked() {
                 open_url(&latest.mac_url);
+                self.fw_update = true;
+                self.send(Cmd::Pause(true));
             }
             if ui.add(button("Windows version")).on_hover_text(latest.win_url.as_str()).clicked() {
                 open_url(&latest.win_url);
+            }
+            if !self.fw_update && ui.add(button("Release the charger for an update…")).on_hover_text("SkyRC's update tool cannot reach the charger while this app is connected to it").clicked() {
+                self.fw_update = true;
+                self.send(Cmd::Pause(true));
             }
             if ui.add(button("SkyRC page")).on_hover_text(crate::firmware::PAGE).clicked() {
                 open_url(crate::firmware::PAGE);
@@ -3508,6 +3565,7 @@ impl eframe::App for App {
             Tab::Charger => self.charger(ui),
         });
         self.confirm_window(ctx);
+        self.firmware_window(ctx);
         self.db_windows(ctx);
         self.share_window(ctx);
         self.lib_photo_window(ctx);

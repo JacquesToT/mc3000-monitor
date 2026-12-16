@@ -15,6 +15,9 @@ pub enum Cmd {
     #[allow(dead_code)]
     Poll(bool),
     Bluetooth(bool),
+    /// Let go of the charger (USB and Bluetooth) and stay away until `Pause(false)`: SkyRC's
+    /// firmware tool can only open the charger when nobody else has it.
+    Pause(bool),
     /// Charger settings and version (Bluetooth only, as the Android app).
     ReadSettings,
     WriteSettings(ChargerSettings),
@@ -74,6 +77,7 @@ fn run(rx: Receiver<Cmd>, tx: Sender<Ev>, ctx: eframe::egui::Context) {
         .ok();
     let mut bt: Option<ble::Ble> = None;
     let mut bt_on = false;
+    let mut paused = false;
     let mut bt_slot: u8 = 0;
     let mut bt_last_try = Instant::now() - Duration::from_secs(60);
     let mut bt_raw_logged = 0;
@@ -104,9 +108,25 @@ fn run(rx: Receiver<Cmd>, tx: Sender<Ev>, ctx: eframe::egui::Context) {
                         bt_last_try = Instant::now() - Duration::from_secs(60);
                     }
                 }
+                Ok(Cmd::Pause(on)) => {
+                    paused = on;
+                    if on {
+                        if let (Some(b), Some(rt)) = (bt.take(), rt.as_ref()) {
+                            b.disconnect(rt);
+                        }
+                        dev = None;
+                        queue.clear();
+                        bt_queue.clear();
+                        send(Ev::Connected(None));
+                        send(Ev::Log("Charger released for the firmware update".into()));
+                    } else {
+                        last_try = Instant::now() - Duration::from_secs(5);
+                        bt_last_try = Instant::now() - Duration::from_secs(60);
+                    }
+                }
                 Ok(c) if bt.is_some() => match c {
                     // The charger can't send its programs over Bluetooth (the Android app doesn't either).
-                    Cmd::ReadProgram(_) | Cmd::Poll(_) | Cmd::Bluetooth(_) => {}
+                    Cmd::ReadProgram(_) | Cmd::Poll(_) | Cmd::Bluetooth(_) | Cmd::Pause(_) => {}
                     // Android app (ProgramFragment): stop the slot, wait 500 ms, then the two halves 50 ms apart.
                     Cmd::WriteProgram(s, p) => {
                         let mask = 1u8 << s.min(3);
@@ -135,7 +155,7 @@ fn run(rx: Receiver<Cmd>, tx: Sender<Ev>, ctx: eframe::egui::Context) {
                     Cmd::Start(_) => queue.push_back(protocol::start_stop(protocol::CMD_START)),
                     Cmd::Stop(_) => queue.push_back(protocol::start_stop(protocol::CMD_STOP)),
                     Cmd::Poll(_) => {}
-                    Cmd::Bluetooth(_) => {}
+                    Cmd::Bluetooth(_) | Cmd::Pause(_) => {}
                     // The original reads system data with slot byte 4 after the four programs.
                     Cmd::ReadVersion => queue.push_back(protocol::slot_request(protocol::CMD_SYSTEM, 4)),
                     // The Windows original has no settings over USB; these need Bluetooth.
@@ -229,6 +249,11 @@ fn run(rx: Receiver<Cmd>, tx: Sender<Ev>, ctx: eframe::egui::Context) {
         }
 
         // (Re)connect.
+        if dev.is_none() && paused {
+            queue.clear();
+            std::thread::sleep(Duration::from_millis(100));
+            continue;
+        }
         if dev.is_none() {
             if last_try.elapsed() >= Duration::from_secs(1) {
                 last_try = Instant::now();
@@ -352,5 +377,46 @@ fn ble_log(line: &str) {
     let _ = std::fs::create_dir_all(crate::library::data_dir());
     if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
         let _ = writeln!(f, "{line}");
+    }
+}
+
+#[cfg(test)]
+mod pause_tests {
+    use super::*;
+    use std::sync::mpsc::channel;
+
+    fn wait_for(rx: &Receiver<Ev>, secs: u64, want: impl Fn(&Ev) -> bool) -> bool {
+        let end = Instant::now() + Duration::from_secs(secs);
+        while Instant::now() < end {
+            if let Ok(e) = rx.recv_timeout(Duration::from_millis(100)) {
+                if want(&e) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// Needs the charger on USB. While paused, somebody else (SkyRC's firmware tool) must be
+    /// able to open the charger; afterwards the app must find it again.
+    #[test]
+    #[ignore]
+    fn pause_lets_go_of_the_usb_charger() {
+        let (ctx, crx) = channel();
+        let (etx, erx) = channel();
+        spawn(crx, etx, eframe::egui::Context::default());
+        assert!(wait_for(&erx, 5, |e| matches!(e, Ev::Connected(Some(LinkKind::Usb)))), "charger not found on USB");
+        let open = || {
+            let api = hidapi::HidApi::new().unwrap();
+            let path = api.device_list().find(|d| d.vendor_id() == protocol::VID && d.product_id() == protocol::PID).map(|d| d.path().to_owned());
+            path.map(|p| api.open_path(&p).is_ok())
+        };
+        assert_eq!(open(), Some(false), "expected the charger to be taken while the app is connected");
+        ctx.send(Cmd::Pause(true)).unwrap();
+        assert!(wait_for(&erx, 3, |e| matches!(e, Ev::Connected(None))), "no disconnect after pause");
+        std::thread::sleep(Duration::from_millis(1500));
+        assert_eq!(open(), Some(true), "the charger is still taken while paused");
+        ctx.send(Cmd::Pause(false)).unwrap();
+        assert!(wait_for(&erx, 5, |e| matches!(e, Ev::Connected(Some(LinkKind::Usb)))), "not reconnected after pause");
     }
 }
