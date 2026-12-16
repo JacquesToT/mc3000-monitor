@@ -11,9 +11,11 @@ pub const KNOWN_LATEST: &str = "1.27";
 pub const KNOWN_MAC_URL: &str = "https://www.skyrc.com/files/203/MC3000_Firmware_Update_V1.27_macOS.zip";
 pub const KNOWN_WIN_URL: &str = "https://www.skyrc.com/files/93/MC3000_Firmware_Update__V1.27.zip";
 /// The Android app asks for an update before it shows the settings below this version.
+#[cfg_attr(feature = "appstore", allow(dead_code))]
 pub const MIN_FOR_SETTINGS: &str = "1.14";
 
 #[derive(Clone, Debug)]
+#[cfg_attr(feature = "appstore", allow(dead_code))]
 pub struct Latest {
     pub version: String,
     pub mac_url: String,
@@ -39,6 +41,7 @@ pub fn hundredths(v: &str) -> Option<u32> {
 }
 
 /// The newest update tools linked on the page: (version, macOS link, Windows link).
+#[cfg_attr(feature = "appstore", allow(dead_code))]
 pub fn parse_page(html: &str) -> Option<Latest> {
     let mut best: Option<(u32, String, String, String)> = None; // (v, text, mac, win)
     for part in html.split("href=\"").skip(1) {
@@ -68,6 +71,7 @@ pub fn parse_page(html: &str) -> Option<Latest> {
 }
 
 /// Read SkyRC's page (sends nothing but a plain page request).
+#[cfg_attr(feature = "appstore", allow(dead_code))]
 pub fn fetch_latest() -> Result<Latest, String> {
     let html = ureq::get(PAGE)
         .set("User-Agent", "Mozilla/5.0 (Macintosh) MC3000-Monitor")
@@ -160,8 +164,9 @@ fn image_from_zip(zip_bytes: &[u8], version: &str, verified: &[(&str, &str)]) ->
 
 /// Open a web address in the default browser.
 pub fn open_url(url: &str) {
+    // LaunchServices (NSWorkspace) instead of /usr/bin/open: works inside the App Sandbox.
     #[cfg(target_os = "macos")]
-    let _ = std::process::Command::new("/usr/bin/open").arg(url).spawn();
+    let _ = webbrowser::open(url);
     #[cfg(target_os = "windows")]
     let _ = std::process::Command::new("cmd").args(["/C", "start", "", url]).spawn();
     #[cfg(all(unix, not(target_os = "macos")))]

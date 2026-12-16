@@ -2,18 +2,30 @@ mod app;
 mod ble;
 mod celldb;
 mod claude;
+mod demo;
 mod firmware;
 mod flash;
 mod github;
 mod icon;
 mod library;
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", not(feature = "appstore")))]
 mod macapp;
 mod protocol;
 mod safety;
 mod usb;
 
 use eframe::egui;
+
+/// Name shown in the window title.
+#[cfg(not(feature = "appstore"))]
+pub const APP_NAME: &str = "MC3000 Monitor";
+#[cfg(feature = "appstore")]
+pub const APP_NAME: &str = "Charger Monitor for MC3000";
+/// Short name for the label in the top bar.
+#[cfg(not(feature = "appstore"))]
+pub const SHORT_NAME: &str = "MC3000 Monitor";
+#[cfg(feature = "appstore")]
+pub const SHORT_NAME: &str = "Charger Monitor";
 
 fn main() -> eframe::Result<()> {
     let args: Vec<String> = std::env::args().collect();
@@ -60,9 +72,10 @@ fn main() -> eframe::Result<()> {
 
     // Look for the charger over Bluetooth straight away. macOS only allows Bluetooth from an
     // app bundle, so a bare program reopens itself as one first (not for screenshots).
-    #[cfg(target_os = "macos")]
+    #[cfg(all(target_os = "macos", not(feature = "appstore")))]
     if screenshot.is_none()
         && !args.iter().any(|a| a == "--bluetooth")
+        && !args.iter().any(|a| a == "--demo")
         && library::auto_bluetooth()
         && !macapp::in_bundle()
     {
@@ -82,7 +95,7 @@ fn main() -> eframe::Result<()> {
     }
 
     let mut viewport = egui::ViewportBuilder::default()
-        .with_title("MC3000 Monitor")
+        .with_title(APP_NAME)
         .with_inner_size([1180.0, 760.0])
         .with_min_inner_size([900.0, 600.0])
         .with_icon(std::sync::Arc::new(icon::icon_data()));
@@ -108,7 +121,7 @@ fn main() -> eframe::Result<()> {
     }
 
     eframe::run_native(
-        "MC3000 Monitor",
+        APP_NAME,
         options,
         Box::new(move |cc| Ok(Box::new(app::App::new(cc, screenshot)))),
     )

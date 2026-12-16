@@ -22,6 +22,7 @@ A native macOS app for the **SkyRC MC3000** universal battery charger. It shows 
 - **Photos with a program**: add up to 5 photos of the cell to a library program (*+ Add* under *Photos* in the editor). The app keeps a smaller copy without location data; the original file is left alone.
 - **Community database**: the *Community* tab shows cells and charge programs that other users shared ([mc3000-cells](https://github.com/JacquesToT/mc3000-cells)), with photos, search and filters. *Add to my library* copies a program; it stays marked "from community database – unchecked" until you have compared it with the label on the cell. Nobody checks the community database: always compare before you charge.
 - **Share to the community database**: right-click a program and choose *Share to community database…*. Sign in with GitHub, describe the cell and add 1 to 5 photos of it (made smaller and saved without location data); the program's own photos are already filled in. The app sends it as a pull request; an automatic check adds it or shows why not. Your own cells and programs can be edited or deleted from the Community tab.
+- **Demo**: *Try the demo* on the Monitor tab (or start with `--demo`) shows the app with a simulated charger, for when no charger is connected. Nothing is sent to a real charger.
 - **Export** readings as CSV.
 
 | Slot detail | Programs | Charger |
@@ -74,6 +75,7 @@ scripts/package-macos.sh                   # makes dist/MC3000 Monitor.app and a
 | `--database` | Open on the *Community* tab |
 | `--share` | Open the *Share to the community database* window for the selected program |
 | `--bluetooth` | Start with Bluetooth on |
+| `--demo` | Start with a simulated charger (no USB or Bluetooth) |
 | `--screenshot <file.png>` | Draw one frame, save it and quit |
 | `--icon <file.png>`, `--icns <file.icns>` | Write the app icon |
 

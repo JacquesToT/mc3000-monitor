@@ -76,6 +76,7 @@ struct FlashUpdate {
     stage: FlashStage,
 }
 
+#[cfg_attr(feature = "appstore", allow(dead_code))]
 enum FlashStage {
     Confirm,
     /// Downloading or writing: the step and 0..1.
@@ -135,6 +136,8 @@ pub struct App {
     tab: Tab,
     tx: Sender<Cmd>,
     rx: Receiver<Ev>,
+    /// While the demo runs: the real worker's channels (it is paused, not stopped).
+    real: Option<(Sender<Cmd>, Receiver<Ev>)>,
     connected: bool,
     ble: Option<String>,
     bt_on: bool,
@@ -288,12 +291,14 @@ impl App {
         usb::spawn(worker_rx, worker_tx, cc.egui_ctx.clone());
         // Bluetooth on at start: asked for, or the automatic search (not for screenshots; on macOS
         // only inside the app bundle, where Bluetooth is allowed).
-        #[cfg(target_os = "macos")]
+        #[cfg(all(target_os = "macos", not(feature = "appstore")))]
         let bt_allowed = crate::macapp::in_bundle();
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(any(not(target_os = "macos"), feature = "appstore"))]
         let bt_allowed = true;
-        let bt_start = std::env::args().any(|a| a == "--bluetooth")
-            || (shot_path.is_none() && bt_allowed && crate::library::auto_bluetooth());
+        let demo_start = std::env::args().any(|a| a == "--demo");
+        let bt_start = !demo_start
+            && (std::env::args().any(|a| a == "--bluetooth")
+                || (shot_path.is_none() && bt_allowed && crate::library::auto_bluetooth()));
         if bt_start {
             let _ = ctx_tx.send(Cmd::Bluetooth(true));
         }
@@ -313,6 +318,7 @@ impl App {
             },
             tx: ctx_tx,
             rx: ctx_rx,
+            real: None,
             connected: false,
             ble: None,
             bt_on: bt_start,
@@ -353,7 +359,60 @@ impl App {
             frames: 0,
             shot_requested: false,
         };
+        let mut a = a;
+        if demo_start {
+            a.enter_demo(&cc.egui_ctx);
+        }
         a
+    }
+
+    /// Switch to the simulated charger: the real worker lets go of the charger and waits.
+    fn enter_demo(&mut self, ctx: &egui::Context) {
+        if self.real.is_some() {
+            return;
+        }
+        self.send(Cmd::Pause(true));
+        let (tx, worker_rx) = channel();
+        let (worker_tx, rx) = channel();
+        crate::demo::spawn(worker_rx, worker_tx, ctx.clone());
+        let real_tx = std::mem::replace(&mut self.tx, tx);
+        let real_rx = std::mem::replace(&mut self.rx, rx);
+        self.real = Some((real_tx, real_rx));
+        self.clear_charger_state();
+    }
+
+    /// Back to the real worker; the demo thread ends when its channel is dropped.
+    fn leave_demo(&mut self) {
+        let Some((tx, rx)) = self.real.take() else { return };
+        self.tx = tx;
+        self.rx = rx;
+        // What the paused worker said when it let go is of no interest now.
+        while self.rx.try_recv().is_ok() {}
+        self.clear_charger_state();
+        for s in &mut self.slots {
+            s.program = None;
+            s.unsent = false;
+        }
+        self.send(Cmd::Pause(false));
+    }
+
+    /// Forget readings, graphs and what was read from the charger we switch away from.
+    fn clear_charger_state(&mut self) {
+        self.connected = false;
+        self.ble = None;
+        self.running = false;
+        self.idle_reads = 0;
+        self.settings = None;
+        self.version = None;
+        self.alarms.dismiss_all();
+        self.auto_stopped = false;
+        for s in &mut self.slots {
+            s.status = None;
+            s.busy = false;
+            s.history.clear();
+            s.energy_wh = 0.0;
+            s.v_sum = 0.0;
+        }
     }
 
     fn say(&mut self, ctx: &egui::Context, msg: impl Into<String>) {
@@ -390,7 +449,7 @@ impl App {
                     self.connected = false;
                     self.running = false;
                     self.ble = Some(name);
-                    self.say(ctx, "Bluetooth connected");
+                    self.say(ctx, if self.real.is_some() { "Demo charger connected" } else { "Bluetooth connected" });
                     // As the Android app: read the charger's settings and version on connect.
                     self.send(Cmd::ReadSettings);
                 }
@@ -560,6 +619,30 @@ impl App {
         if self.alarms.raise(live, &self.app_settings.safety) {
             self.auto_stopped = true;
             self.stop(ctx);
+        }
+    }
+
+    /// The bar across the top while the demo runs.
+    fn demo_bar(&mut self, ctx: &egui::Context) {
+        if self.real.is_none() {
+            return;
+        }
+        let mut leave = false;
+        egui::TopBottomPanel::top("demo")
+            .frame(egui::Frame::default().fill(SURFACE).inner_margin(egui::Margin::symmetric(24, 8)))
+            .show_separator_line(false)
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Demo – simulated charger. Nothing is sent to a real charger.").strong().color(WARN));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.button("Leave demo").clicked() {
+                            leave = true;
+                        }
+                    });
+                });
+            });
+        if leave {
+            self.leave_demo();
         }
     }
 
@@ -1077,7 +1160,7 @@ impl App {
             .show(ctx, |ui| {
                 ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = 28.0;
-                    ui.label(RichText::new("MC3000 Monitor").font(semibold(15.0)));
+                    ui.label(RichText::new(crate::SHORT_NAME).font(semibold(15.0)));
                     for (t, name) in [(Tab::Monitor, "Monitor"), (Tab::Programs, "Programs"), (Tab::Database, "Community"), (Tab::Charger, "Charger")] {
                         if tab_button(ui, name, self.tab == t).clicked() {
                             if t == Tab::Monitor && self.tab == Tab::Monitor {
@@ -1088,7 +1171,10 @@ impl App {
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = 8.0;
-                        let (dot, txt) = if self.flash.as_ref().map_or(false, |f| matches!(f.stage, FlashStage::Busy(..))) {
+                        let demo = self.real.is_some();
+                        let (dot, txt) = if demo {
+                            (ONLINE, "Demo charger")
+                        } else if self.flash.as_ref().map_or(false, |f| matches!(f.stage, FlashStage::Busy(..))) {
                             (WARN, "Updating firmware…")
                         } else if self.fw_update {
                             (WARN, "Released for firmware update")
@@ -1121,7 +1207,7 @@ impl App {
                         }
                         let show_status = need + status_w <= room;
                         bt_changed = ui
-                            .checkbox(&mut self.bt_on, RichText::new("Bluetooth").size(12.0).color(MUTED))
+                            .add_enabled(!demo, egui::Checkbox::new(&mut self.bt_on, RichText::new("Bluetooth").size(12.0).color(MUTED)))
                             .on_hover_text("Look for the charger via Bluetooth when there is no USB cable (automatically at start-up while this is ticked). Over Bluetooth you can watch, send programs and start.")
                             .changed();
                         ui.add_space(4.0);
@@ -1158,7 +1244,7 @@ impl App {
         }
         crate::library::set_auto_bluetooth(self.bt_on);
         self.app_settings.auto_bluetooth = self.bt_on;
-        #[cfg(target_os = "macos")]
+        #[cfg(all(target_os = "macos", not(feature = "appstore")))]
         if self.bt_on && !crate::macapp::in_bundle() {
             // macOS kills a bare program on its first Bluetooth call: reopen as an app.
             let mut args = vec!["--bluetooth"];
@@ -1326,26 +1412,39 @@ impl App {
         if self.connected || self.ble.is_some() {
             self.send(Cmd::ReadVersion);
         }
-        let (tx, rx) = channel();
-        let ctx = ctx.clone();
-        std::thread::spawn(move || {
-            let _ = tx.send(crate::firmware::fetch_latest());
-            ctx.request_repaint();
-        });
-        self.fw_rx = Some(rx);
-        self.fw_error = None;
+        // The App Store build only reads the version from the charger: no request to skyrc.com.
+        #[cfg(not(feature = "appstore"))]
+        {
+            let (tx, rx) = channel();
+            let ctx = ctx.clone();
+            std::thread::spawn(move || {
+                let _ = tx.send(crate::firmware::fetch_latest());
+                ctx.request_repaint();
+            });
+            self.fw_rx = Some(rx);
+            self.fw_error = None;
+        }
+        #[cfg(feature = "appstore")]
+        let _ = ctx;
     }
 
     fn firmware_card(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        use crate::firmware::{hundredths, open_url, MIN_FOR_SETTINGS};
+        use crate::firmware::open_url;
         ui.horizontal(|ui| {
             ui.label(RichText::new("Device & firmware").font(semibold(16.0)));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let busy = self.fw_rx.is_some();
+                #[cfg(not(feature = "appstore"))]
                 let txt = if busy { "Checking…" } else { "⟲ Check firmware" };
+                #[cfg(feature = "appstore")]
+                let txt = "⟲ Read version";
                 if ui
                     .add_enabled(!busy, egui::Button::new(txt))
-                    .on_hover_text("Reads the version from the charger and the newest version from skyrc.com")
+                    .on_hover_text(if cfg!(feature = "appstore") {
+                        "Reads the firmware and hardware version from the charger"
+                    } else {
+                        "Reads the version from the charger and the newest version from skyrc.com"
+                    })
                     .clicked()
                 {
                     self.check_firmware(ctx);
@@ -1361,22 +1460,43 @@ impl App {
             "Not connected".to_string()
         };
         let (fw, hw) = self.version.clone().unwrap_or(("—".into(), "—".into()));
+        #[cfg(not(feature = "appstore"))]
         let latest = self.fw_latest.clone();
+        #[cfg(not(feature = "appstore"))]
         let latest = &latest;
+        #[cfg(not(feature = "appstore"))]
         let src = if latest.online { "skyrc.com" } else { "known on 7 Dec 2026" };
+        #[allow(unused_mut)]
+        let mut rows = vec![
+            ("Connection", conn),
+            ("Firmware in charger", if fw == "—" { fw.clone() } else { format!("V{fw}") }),
+            ("Hardware version", hw),
+        ];
+        #[cfg(not(feature = "appstore"))]
+        rows.push(("Newest firmware", format!("V{}  ({src})", latest.version)));
         egui::Grid::new("device").num_columns(2).spacing([12.0, 6.0]).min_col_width(150.0).show(ui, |ui| {
-            for (k, v) in [
-                ("Connection", conn),
-                ("Firmware in charger", if fw == "—" { fw.clone() } else { format!("V{fw}") }),
-                ("Hardware version", hw),
-                ("Newest firmware", format!("V{}  ({src})", latest.version)),
-            ] {
+            for (k, v) in rows {
                 ui.label(RichText::new(k).color(MUTED));
                 ui.label(RichText::new(v));
                 ui.end_row();
             }
         });
         ui.add_space(6.0);
+        #[cfg(not(feature = "appstore"))]
+        self.firmware_update_ui(ui, &fw, latest);
+        ui.add_space(4.0);
+        ui.horizontal_wrapped(|ui| {
+            let button = |t: &str| egui::Button::new(t).wrap_mode(egui::TextWrapMode::Extend);
+            if ui.add(button("SkyRC page")).on_hover_text(crate::firmware::PAGE).clicked() {
+                open_url(crate::firmware::PAGE);
+            }
+        });
+    }
+
+    /// Update notice and the "Update firmware…" button (not in the App Store build).
+    #[cfg(not(feature = "appstore"))]
+    fn firmware_update_ui(&mut self, ui: &mut egui::Ui, fw: &str, latest: &crate::firmware::Latest) {
+        use crate::firmware::{hundredths, MIN_FOR_SETTINGS};
         if let Some(e) = &self.fw_error {
             ui.label(RichText::new(format!("{e} – showing the last known version.")).color(MUTED));
         }
@@ -1414,19 +1534,12 @@ impl App {
             if self.connected {
                 let newer = hundredths(best).map_or(false, |b| b > h);
                 if ui.horizontal(|ui| ui.add(if newer { go_button("Update firmware…") } else { egui::Button::new("Update firmware…") }).clicked()).inner {
-                    self.flash = Some(FlashUpdate { from: fw.clone(), to: best.to_string(), image: None, download: None, stage: FlashStage::Confirm });
+                    self.flash = Some(FlashUpdate { from: fw.to_string(), to: best.to_string(), image: None, download: None, stage: FlashStage::Confirm });
                 }
             } else if self.ble.is_some() {
                 ui.label(RichText::new("Connect the USB cable to update the firmware.").color(MUTED));
             }
         }
-        ui.add_space(4.0);
-        ui.horizontal_wrapped(|ui| {
-            let button = |t: &str| egui::Button::new(t).wrap_mode(egui::TextWrapMode::Extend);
-            if ui.add(button("SkyRC page")).on_hover_text(crate::firmware::PAGE).clicked() {
-                open_url(crate::firmware::PAGE);
-            }
-        });
     }
 
     fn settings_card(&mut self, ui: &mut egui::Ui, ble: bool) {
@@ -1761,6 +1874,7 @@ impl App {
             }
         });
         ui.add_space(6.0);
+        let mut try_demo = false;
         ui.horizontal_top(|ui| {
             ui.add_space(2.0);
             ui.vertical(|ui| {
@@ -1777,12 +1891,18 @@ impl App {
                         }
                     }
                     ui.checkbox(&mut self.show_log, "Connection log");
+                    if self.real.is_none() && !self.can_send() && link(ui, "Try the demo", MUTED).on_hover_text("Show the app with a simulated charger").clicked() {
+                        try_demo = true;
+                    }
                 });
             });
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
                 self.start_button(ui, 300.0, false);
             });
         });
+        if try_demo {
+            self.enter_demo(&ui.ctx().clone());
+        }
     }
 
     fn slot_panel(&mut self, ui: &mut egui::Ui, i: usize, size: Vec2) {
@@ -3831,6 +3951,7 @@ impl eframe::App for App {
         self.pick_poll(ctx);
 
         self.top_bar(ctx);
+        self.demo_bar(ctx);
         self.alarm_bar(ctx);
 
         if let Some((msg, until)) = self.toast.clone() {
