@@ -17,7 +17,7 @@ A native macOS app for the **SkyRC MC3000** universal battery charger. It shows 
 - **Slot labels**: in the slot list next to the programs, a slot with a cell is marked *Cell*, *Ready* once it also has a program, and *Wrong* (blinking red) when the cell does not fit the battery type set for it.
 - **Safety checks**: warns about unusual settings (such as a charge current that is too high for the cell) and asks for confirmation before sending or starting. While charging, a red bar shows temperature, voltage and charger alarms, and can stop all slots automatically.
 - **Charger settings over Bluetooth**: temperature unit, beep, backlight, screensaver, fan and lowest input voltage. Factory reset and calibration reset are also available.
-- **Firmware check**: reads the firmware version from the charger and compares it with the newest version on skyrc.com. The update itself is done with SkyRC's own tool, which cannot reach the charger while this app is connected to it: quit the app first (best), or let it release the charger with *Release the charger for an update…*.
+- **Firmware check and update**: reads the firmware version from the charger and compares it with the newest version on skyrc.com. Over USB the app can install firmware itself, the newest or a checked older version (now V1.27 or V1.25): it downloads SkyRC's official update tool from skyrc.com, takes the chosen firmware file out of it and checks it against a known SHA-256 before anything is sent (no firmware is stored in this repository). SkyRC's own tool remains the fallback; it cannot reach the charger while this app is connected to it: quit the app first (best), or let it release the charger with *Release the charger for an update…*.
 - **Recognise a cell with Claude** (optional): click *Recognise a cell with Claude…* below the program list, or drop photos on the app. Add up to 5 photos of one cell (from different sides when the label goes round it); Claude reads them together and suggests a program. *Create program for this cell* adds it to your library with those photos. This needs your own Anthropic API key, which is stored in the macOS Keychain.
 - **Photos with a program**: add up to 5 photos of the cell to a library program (*+ Add* under *Photos* in the editor). The app keeps a smaller copy without location data; the original file is left alone.
 - **Community database**: the *Community* tab shows cells and charge programs that other users shared ([mc3000-cells](https://github.com/JacquesToT/mc3000-cells)), with photos, search and filters. *Add to my library* copies a program; it stays marked "from community database – unchecked" until you have compared it with the label on the cell. Nobody checks the community database: always compare before you charge.
@@ -93,6 +93,7 @@ Charging batteries can be dangerous. Always check that the battery type and the 
 | Sending programs and starting over Bluetooth | Built like SkyRC's Android app; little testing so far |
 | USB on macOS | Not yet |
 | Settings, resets, per-slot start/stop and firmware read | Not yet on hardware; built from the protocol |
+| Firmware update over USB | Tested on hardware (V1.24 → V1.25, hardware 2.2) |
 
 Reports are welcome. Run the app with *Connection log* on and attach the log to an issue.
 

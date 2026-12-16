@@ -172,7 +172,7 @@ fn split_groups(s: &str) -> (String, Vec<String>) {
 
 /// Every cell size `text` names: a size as a word of its own ("AA", "(AAA)", "18650"), inside
 /// a model code ("INR18650-25R"), and C or D only as "(C)" or next to "size" / "cell".
-fn sizes_named(text: &str) -> Vec<&'static str> {
+pub(super) fn sizes_named(text: &str) -> Vec<&'static str> {
     let (top, groups) = split_groups(text);
     let mut out: Vec<&'static str> = Vec::new();
     for (i, seg) in std::iter::once(&top).chain(&groups).enumerate() {

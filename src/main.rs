@@ -3,6 +3,7 @@ mod ble;
 mod celldb;
 mod claude;
 mod firmware;
+mod flash;
 mod github;
 mod icon;
 mod library;

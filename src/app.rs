@@ -2,7 +2,7 @@ use crate::claude;
 use crate::library::{AppSettings, Library, Saved};
 use crate::protocol::{self, ChargerSettings, Program, Status, CYCLE_MODES, MODE_CYCLE, TYPE_NAMES};
 use crate::safety::{self, SafetySettings, Warning, WarningKind};
-use crate::usb::{self, Cmd, Ev, LinkKind};
+use crate::usb::{self, Cmd, Ev, FlashEv, LinkKind};
 use eframe::egui::{self, Color32, Pos2, RichText, Stroke, Vec2};
 use std::path::PathBuf;
 use std::sync::mpsc::{channel, Receiver, Sender};
@@ -64,6 +64,24 @@ enum Confirm {
     Send { slots: Vec<usize> },
     /// Delete this program from the library.
     Delete(usize),
+}
+
+/// A firmware update by this app (see `flash_window`).
+struct FlashUpdate {
+    from: String,
+    to: String,
+    /// The verified file once downloaded, kept for "Try again". Some = sent to the charger.
+    image: Option<Vec<u8>>,
+    download: Option<Receiver<Result<Vec<u8>, String>>>,
+    stage: FlashStage,
+}
+
+enum FlashStage {
+    Confirm,
+    /// Downloading or writing: the step and 0..1.
+    Busy(String, f32),
+    Done,
+    Failed(String),
 }
 
 #[derive(PartialEq, Clone, Copy)]
@@ -129,6 +147,8 @@ pub struct App {
     open_field: Option<(usize, Field)>,
     /// Words the library list is filtered on (name, battery type, mode, note).
     lib_filter: String,
+    /// The cell size the program list is filtered on (read from the name and note of a program).
+    lib_size: Option<&'static str>,
     db: dbtab::DbState,
     /// GitHub sign-in and the share / edit / delete window for the cell database.
     share: share::ShareState,
@@ -159,6 +179,7 @@ pub struct App {
     fw_latest: crate::firmware::Latest,
     fw_rx: Option<Receiver<Result<crate::firmware::Latest, String>>>,
     fw_error: Option<String>,
+    flash: Option<FlashUpdate>,
     // --screenshot
     shot_path: Option<PathBuf>,
     frames: u32,
@@ -223,6 +244,7 @@ impl App {
             selected,
             open_field: None,
             lib_filter: String::new(),
+            lib_size: None,
             db: Default::default(),
             share: Default::default(),
             libphoto: Default::default(),
@@ -246,6 +268,7 @@ impl App {
             fw_latest: crate::firmware::Latest::known(),
             fw_rx: None,
             fw_error: None,
+            flash: None,
             shot_path,
             frames: 0,
             shot_requested: false,
@@ -320,7 +343,10 @@ impl App {
                         self.say(ctx, "Charger connected – reading programs");
                     } else if !was_ble || !self.bt_on {
                         self.running = false;
-                        self.say(ctx, "Connection to the charger lost");
+                        // During a firmware update the window says what happens.
+                        if self.flash.is_none() {
+                            self.say(ctx, "Connection to the charger lost");
+                        }
                     }
                 }
                 Ev::Program { slot, busy, program } => {
@@ -357,6 +383,32 @@ impl App {
                     if self.log.len() > 300 {
                         self.log.remove(0);
                     }
+                }
+                Ev::Flash(e) => {
+                    if let Some(f) = &mut self.flash {
+                        f.stage = match e {
+                            FlashEv::Progress(p, step) => FlashStage::Busy(step, p),
+                            FlashEv::Done => {
+                                // Read again when the charger is back (on connect).
+                                self.version = None;
+                                FlashStage::Done
+                            }
+                            FlashEv::Failed(e) => FlashStage::Failed(e),
+                        };
+                    }
+                }
+            }
+        }
+        if let Some(f) = &mut self.flash {
+            if let Some(Ok(r)) = f.download.as_ref().map(|rx| rx.try_recv()) {
+                f.download = None;
+                match r {
+                    Ok(image) => {
+                        f.image = Some(image.clone());
+                        f.stage = FlashStage::Busy("Restarting the charger in update mode…".into(), 0.0);
+                        let _ = self.tx.send(Cmd::Flash { image, enter: true });
+                    }
+                    Err(e) => f.stage = FlashStage::Failed(e),
                 }
             }
         }
@@ -753,6 +805,126 @@ impl App {
         }
     }
 
+    /// A firmware update by this app over USB: confirm, download and check the file, write it.
+    /// While busy the window has no buttons and cannot be closed.
+    fn flash_window(&mut self, ctx: &egui::Context) {
+        let Some(f) = &self.flash else { return };
+        let slot_busy = self.running || self.slots.iter().any(|s| s.busy || s.status.as_ref().map_or(false, |x| matches!(x.state, 1..=3)));
+        let sent = f.image.is_some();
+        let (mut start, mut retry, mut close) = (false, false, false);
+        let mut to = f.to.clone();
+        egui::Window::new("Update the charger's firmware")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .show(ctx, |ui| {
+                ui.set_max_width(480.0);
+                match &f.stage {
+                    FlashStage::Confirm => {
+                        ui.horizontal(|ui| {
+                            ui.label("Firmware version");
+                            egui::ComboBox::from_id_salt("flash_version").selected_text(format!("V{to}")).show_ui(ui, |ui| {
+                                for v in crate::firmware::verified_versions() {
+                                    ui.selectable_value(&mut to, v.to_string(), format!("V{v}"));
+                                }
+                            });
+                        });
+                        ui.label(format!("This app installs firmware V{to} in the charger (now V{}).", f.from));
+                        let (have, want) = (crate::firmware::hundredths(&f.from), crate::firmware::hundredths(&to));
+                        if let (Some(h), Some(w)) = (have, want) {
+                            if w < h {
+                                ui.label(RichText::new("This installs an older version.").color(MUTED));
+                            } else if w == h {
+                                ui.label(RichText::new("This reinstalls the same version.").color(MUTED));
+                            }
+                        }
+                        ui.add_space(6.0);
+                        for line in [
+                            "Stop all slots and take the batteries out.",
+                            "Use the USB cable, and do not unplug it or close this app during the update.",
+                            "It takes about two and a half minutes.",
+                            "The old firmware cannot be saved first. Afterwards only versions SkyRC offers can be installed.",
+                            "If it fails, the charger stays in update mode and you can try again (or use SkyRC's tool).",
+                        ] {
+                            ui.add(egui::Label::new(format!("•  {line}")).wrap());
+                        }
+                        ui.add_space(10.0);
+                        if slot_busy {
+                            ui.label(RichText::new("A slot is running – stop all slots before you update.").color(WARN));
+                        }
+                        ui.horizontal(|ui| {
+                            if ui.add_enabled(!slot_busy, go_button("Start update")).on_disabled_hover_text("Stop all slots first").clicked() {
+                                start = true;
+                            }
+                            if ui.button("Cancel").clicked() {
+                                close = true;
+                            }
+                        });
+                    }
+                    FlashStage::Busy(step, p) => {
+                        ui.label(RichText::new("Do not unplug the charger or close this app.").font(semibold(14.0)));
+                        ui.add_space(6.0);
+                        ui.label(step);
+                        ui.add(egui::ProgressBar::new(*p).show_percentage().animate(true));
+                    }
+                    FlashStage::Done => {
+                        ui.label(RichText::new("✔ Firmware updated").color(C_CAP).strong());
+                        ui.label(RichText::new("The charger restarts; its version is read again as soon as it is back.").color(MUTED));
+                        ui.add_space(10.0);
+                        if ui.add(go_button("Close")).clicked() {
+                            close = true;
+                        }
+                    }
+                    FlashStage::Failed(e) => {
+                        ui.label(RichText::new("The update did not finish").color(C_TEMP).strong());
+                        ui.add(egui::Label::new(e.as_str()).wrap());
+                        ui.add_space(6.0);
+                        let next = if sent {
+                            "The charger may still be in update mode. Click Try again, or close this window and use SkyRC's update tool: \
+                             MC3000 Monitor stays away from the charger until you reconnect it."
+                        } else {
+                            "Nothing was sent to the charger."
+                        };
+                        ui.add(egui::Label::new(RichText::new(next).color(MUTED)).wrap());
+                        ui.add_space(10.0);
+                        ui.horizontal(|ui| {
+                            if ui.add(go_button("Try again")).clicked() {
+                                retry = true;
+                            }
+                            if ui.button("Close").clicked() {
+                                close = true;
+                            }
+                        });
+                    }
+                }
+            });
+        let Some(f) = &mut self.flash else { return };
+        f.to = to;
+        if start || (retry && !sent) {
+            let latest = self.fw_latest.clone();
+            let version = f.to.clone();
+            let (tx, rx) = channel();
+            let ctx = ctx.clone();
+            std::thread::spawn(move || {
+                let _ = tx.send(crate::firmware::download_image(&latest, &version));
+                ctx.request_repaint();
+            });
+            f.download = Some(rx);
+            f.stage = FlashStage::Busy("Downloading the firmware from skyrc.com…".into(), 0.0);
+        } else if retry {
+            if let Some(image) = f.image.clone() {
+                f.stage = FlashStage::Busy("Waiting for the charger in update mode…".into(), 0.0);
+                self.send(Cmd::Flash { image, enter: false });
+            }
+        } else if close {
+            // After a failed write the worker stays away from the charger: show how to go on.
+            if sent && matches!(f.stage, FlashStage::Failed(_)) {
+                self.fw_update = true;
+            }
+            self.flash = None;
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn draw_confirm(
         &mut self,
@@ -836,7 +1008,9 @@ impl App {
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = 8.0;
-                        let (dot, txt) = if self.fw_update {
+                        let (dot, txt) = if self.flash.as_ref().map_or(false, |f| matches!(f.stage, FlashStage::Busy(..))) {
+                            (WARN, "Updating firmware…")
+                        } else if self.fw_update {
                             (WARN, "Released for firmware update")
                         } else if self.connected {
                             (ONLINE, "Connected via USB")
@@ -1136,17 +1310,35 @@ impl App {
                 ui.label(RichText::new("✔ The charger's firmware is up to date.").color(C_CAP).strong());
             }
             (Some(_), _) => {
+                let ours = crate::firmware::verified(&latest.version);
                 ui.label(RichText::new(format!("⬆ Update available: V{}", latest.version)).color(ACCENT).strong());
                 ui.label(
-                    RichText::new(
-                        "Update with SkyRC's own MC3000 Firmware Update tool over USB. That tool cannot reach the charger while \
-                         this app is connected to it: quit this app first (best), or release the charger below. This app does not write firmware itself.",
-                    )
+                    RichText::new(if ours {
+                        "This app can install it over USB: the file comes from skyrc.com and is checked before anything is sent. \
+                         SkyRC's own MC3000 Firmware Update tool works too, but cannot reach the charger while this app is connected \
+                         to it: quit this app first (best), or release the charger below."
+                    } else {
+                        "Update with SkyRC's own MC3000 Firmware Update tool over USB (this version is not verified for this app yet). \
+                         That tool cannot reach the charger while this app is connected to it: quit this app first (best), or release \
+                         the charger below."
+                    })
                     .color(MUTED),
                 );
                 if have.map_or(false, |h| h < hundredths(MIN_FOR_SETTINGS).unwrap_or(0)) {
                     ui.label(RichText::new(format!("Below V{MIN_FOR_SETTINGS} the charger settings over Bluetooth may not work.")).color(C_TEMP));
                 }
+            }
+        }
+        // Also when up to date: to go back to an older version or to reinstall.
+        let versions = crate::firmware::verified_versions();
+        if let (Some(h), Some(&best), None) = (have, versions.first(), &self.flash) {
+            if self.connected {
+                let newer = hundredths(best).map_or(false, |b| b > h);
+                if ui.horizontal(|ui| ui.add(if newer { go_button("Update firmware…") } else { egui::Button::new("Update firmware…") }).clicked()).inner {
+                    self.flash = Some(FlashUpdate { from: fw.clone(), to: best.to_string(), image: None, download: None, stage: FlashStage::Confirm });
+                }
+            } else if self.ble.is_some() {
+                ui.label(RichText::new("Connect the USB cable to update the firmware.").color(MUTED));
             }
         }
         ui.add_space(4.0);
@@ -1647,6 +1839,9 @@ impl App {
                         action = Some(false);
                     }
                 });
+                if usb && !ble {
+                    ui.add(egui::Label::new(RichText::new("Per slot needs Bluetooth – over USB only all slots together").size(12.0).color(MUTED)).wrap());
+                }
                 ui.add_space(4.0);
                 let plot_size = ui.available_size();
                 if draw_plot(ui, &slot.history, slot.show, plot_size, false)
@@ -1730,7 +1925,7 @@ impl App {
                         modes.push(s.program.mode_name());
                     }
                 }
-                let groups: Vec<(&str, Vec<(String, bool)>)> = [("Type", types), ("Mode", modes)]
+                let mut groups: Vec<(&str, Vec<(String, bool)>)> = [("Type", types), ("Mode", modes)]
                     .into_iter()
                     .map(|(label, row)| {
                         let row = if row.len() > 1 { row } else { Vec::new() };
@@ -1738,10 +1933,20 @@ impl App {
                         (label, row.into_iter().map(|t| (t.to_string(), on(t))).collect())
                     })
                     .collect();
+                // The cell sizes the programs name (AA, AAA, 18650 …), in the order of the database.
+                let named: Vec<Vec<&'static str>> = self.lib.programs.iter().map(lib_sizes).collect();
+                let sizes: Vec<&'static str> = crate::celldb::SIZES.iter().copied().filter(|s| named.iter().any(|n| n.contains(s))).collect();
+                if self.lib_size.map_or(false, |s| !sizes.contains(&s)) {
+                    self.lib_size = None;
+                }
+                groups.push(("Size", sizes.iter().map(|s| (s.to_string(), self.lib_size == Some(*s))).collect()));
                 let mut open = self.app_settings.programs_filters_open;
                 let ev = search_and_filters(ui, &mut self.lib_filter, &["Search"], "Show all programs", &mut open, &groups);
                 let without = |filter: &str, gone: &dyn Fn(&str) -> bool| filter.split_whitespace().filter(|w| !gone(w)).collect::<Vec<&str>>().join(" ");
                 match ev {
+                    Some(FilterEvent::Toggle(g, k)) if groups[g].0 == "Size" => {
+                        self.lib_size = if groups[g].1[k].1 { None } else { Some(sizes[k]) };
+                    }
                     Some(FilterEvent::Toggle(g, k)) => {
                         let (t, on) = &groups[g].1[k];
                         let mut f = without(&self.lib_filter, &|w| w.eq_ignore_ascii_case(t));
@@ -1751,7 +1956,8 @@ impl App {
                         self.lib_filter = f;
                     }
                     Some(FilterEvent::Clear) => {
-                        let all: Vec<&String> = groups.iter().flat_map(|(_, items)| items.iter().map(|(t, _)| t)).collect();
+                        let all: Vec<&String> = groups.iter().filter(|(l, _)| *l != "Size").flat_map(|(_, items)| items.iter().map(|(t, _)| t)).collect();
+                        self.lib_size = None;
                         self.lib_filter = without(&self.lib_filter, &|w| all.iter().any(|t| w.eq_ignore_ascii_case(t)));
                     }
                     Some(FilterEvent::OpenChanged) => {
@@ -1784,6 +1990,9 @@ impl App {
                     let n = self.lib.programs.len();
                     let mut shown = 0;
                     for i in 0..n {
+                        if self.lib_size.map_or(false, |s| !named[i].contains(&s)) {
+                            continue;
+                        }
                         if !words.is_empty() {
                             let s = &self.lib.programs[i];
                             let hay = format!("{} {} {}", s.name, s.program.summary(), s.note).to_lowercase();
@@ -1813,6 +2022,21 @@ impl App {
                         }
                         r.context_menu(|ui| {
                             ui.set_min_width(170.0);
+                            let tip = "Put this program in the slot and send it to the charger";
+                            ui.menu_button("Send to", |ui| {
+                                for k in 0..4 {
+                                    if ui.button(format!("Slot {}", k + 1)).on_hover_text(tip).clicked() {
+                                        action = Some(LibAction::SendTo(i, Some(k)));
+                                        ui.close_menu();
+                                    }
+                                }
+                                ui.separator();
+                                if ui.button("All slots").on_hover_text(tip).clicked() {
+                                    action = Some(LibAction::SendTo(i, None));
+                                    ui.close_menu();
+                                }
+                            });
+                            ui.separator();
                             if ui.button("Duplicate").clicked() {
                                 action = Some(LibAction::Duplicate(i));
                                 ui.close_menu();
@@ -1893,6 +2117,18 @@ impl App {
                 self.save_lib(ctx);
             }
             LibAction::Share(i) => self.share_open(ctx, i),
+            LibAction::SendTo(i, slot) => {
+                let slots: Vec<usize> = slot.map_or((0..4).collect(), |k| vec![k]);
+                let program = self.lib.programs[i].program.clone();
+                // A busy slot is skipped (with a message).
+                let put: Vec<usize> = slots.into_iter().filter(|&k| self.put_in_slot(ctx, k, program.clone())).collect();
+                if put.is_empty() {
+                } else if self.can_send() {
+                    self.request_send(put);
+                } else {
+                    self.say(ctx, "Put in the slot – it is sent when the charger is connected and you click Send or Start");
+                }
+            }
             LibAction::Import => self.import_lib(ctx),
             LibAction::Export => self.export_lib(ctx),
         }
@@ -2329,6 +2565,11 @@ enum SlotAct {
     Clear,
 }
 
+/// The cell sizes a program of the library names in its name or note.
+fn lib_sizes(s: &Saved) -> Vec<&'static str> {
+    share::sizes_named(&format!("{} {}", s.name, s.note))
+}
+
 #[derive(Clone, Copy)]
 enum LibAction {
     Duplicate(usize),
@@ -2336,6 +2577,9 @@ enum LibAction {
     Delete(usize),
     MarkChecked(usize),
     Share(usize),
+    /// Put the program in these slots and send it to the charger.
+    /// (None = all four slots.)
+    SendTo(usize, Option<usize>),
     Import,
     Export,
 }
@@ -3566,6 +3810,7 @@ impl eframe::App for App {
         });
         self.confirm_window(ctx);
         self.firmware_window(ctx);
+        self.flash_window(ctx);
         self.db_windows(ctx);
         self.share_window(ctx);
         self.lib_photo_window(ctx);
