@@ -2018,7 +2018,7 @@ dependencies = [
 
 [[package]]
 name = "mc3000-monitor"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "base64",
  "btleplug",

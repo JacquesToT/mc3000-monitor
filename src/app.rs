@@ -1316,11 +1316,10 @@ impl App {
                     RichText::new(if ours {
                         "This app can install it over USB: the file comes from skyrc.com and is checked before anything is sent. \
                          SkyRC's own MC3000 Firmware Update tool works too, but cannot reach the charger while this app is connected \
-                         to it: quit this app first (best), or release the charger below."
+                         to it: quit this app first."
                     } else {
                         "Update with SkyRC's own MC3000 Firmware Update tool over USB (this version is not verified for this app yet). \
-                         That tool cannot reach the charger while this app is connected to it: quit this app first (best), or release \
-                         the charger below."
+                         That tool (see the SkyRC page) cannot reach the charger while this app is connected to it: quit this app first."
                     })
                     .color(MUTED),
                 );
@@ -1344,18 +1343,6 @@ impl App {
         ui.add_space(4.0);
         ui.horizontal_wrapped(|ui| {
             let button = |t: &str| egui::Button::new(t).wrap_mode(egui::TextWrapMode::Extend);
-            if ui.add(button("Download updater (macOS)")).on_hover_text(latest.mac_url.as_str()).clicked() {
-                open_url(&latest.mac_url);
-                self.fw_update = true;
-                self.send(Cmd::Pause(true));
-            }
-            if ui.add(button("Windows version")).on_hover_text(latest.win_url.as_str()).clicked() {
-                open_url(&latest.win_url);
-            }
-            if !self.fw_update && ui.add(button("Release the charger for an update…")).on_hover_text("SkyRC's update tool cannot reach the charger while this app is connected to it").clicked() {
-                self.fw_update = true;
-                self.send(Cmd::Pause(true));
-            }
             if ui.add(button("SkyRC page")).on_hover_text(crate::firmware::PAGE).clicked() {
                 open_url(crate::firmware::PAGE);
             }
@@ -2001,7 +1988,8 @@ impl App {
                             }
                         }
                         shown += 1;
-                        let r = library_row(ui, &self.lib.programs[i], self.selected == Some(i));
+                        let by = self.community_by(&self.lib.programs[i]);
+                        let r = library_row(ui, &self.lib.programs[i], self.selected == Some(i), by.as_deref());
                         if r.clicked() || r.secondary_clicked() {
                             self.selected = Some(i);
                         }
@@ -3046,7 +3034,7 @@ enum SlotLook {
 struct DragSlot(usize);
 
 /// One program in the library list: name on top, type, mode and current below.
-fn library_row(ui: &mut egui::Ui, s: &Saved, selected: bool) -> egui::Response {
+fn library_row(ui: &mut egui::Ui, s: &Saved, selected: bool, community: Option<&str>) -> egui::Response {
     let w = ui.available_width();
     let unchecked = s.unchecked();
     let (rect, r) = ui.allocate_exact_size(Vec2::new(w, if unchecked { 66.0 } else { 50.0 }), egui::Sense::click_and_drag());
@@ -3061,9 +3049,17 @@ fn library_row(ui: &mut egui::Ui, s: &Saved, selected: bool) -> egui::Response {
     painter.rect_filled(rect, 8.0, bg);
     let x = rect.left() + 12.0;
     let room = w - 24.0;
+    // A community program carries a badge at the end of its second line (the name keeps its room).
+    let badge = community.map(|by| {
+        let b = pill_rect(&painter, ui, Pos2::new(rect.right() - 10.0, rect.top() + 37.0), "community", CHIP_ON, CHIP_ON_TEXT);
+        if r.hovered() {
+            r.clone().on_hover_text(format!("In the community database, shared by {by}"));
+        }
+        b.width() + 8.0
+    });
     let name = truncated(ui, &s.name, egui::FontId::proportional(14.0), TEXT, room);
     painter.galley(Pos2::new(x, rect.top() + 9.0), name, TEXT);
-    let line = truncated(ui, &short_summary(&s.program), egui::FontId::proportional(12.0), MUTED, room);
+    let line = truncated(ui, &short_summary(&s.program), egui::FontId::proportional(12.0), MUTED, room - badge.unwrap_or(0.0));
     painter.galley(Pos2::new(x, rect.top() + 29.0), line, MUTED);
     if unchecked {
         let warn = truncated(ui, "⚠ from community database – unchecked", egui::FontId::proportional(11.5), WARN, w - 16.0);
@@ -3753,6 +3749,7 @@ impl eframe::App for App {
         }
 
         self.db_poll(ctx);
+        self.db_cached_once();
         if self.tab == Tab::Database && !self.db.opened {
             self.db_refresh(ctx);
             self.share_check(ctx);

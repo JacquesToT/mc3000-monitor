@@ -17,6 +17,8 @@ pub const MIN_FOR_SETTINGS: &str = "1.14";
 pub struct Latest {
     pub version: String,
     pub mac_url: String,
+    /// Read from the page; the app no longer links to it.
+    #[allow(dead_code)]
     pub win_url: String,
     /// false when the page could not be read and the known values are used.
     pub online: bool,

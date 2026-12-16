@@ -22,6 +22,8 @@ pub struct DbState {
     /// The index has been asked for (done once, when the tab is first shown).
     pub(super) opened: bool,
     index: Option<Index>,
+    /// The saved copy was looked for (for the community badge in the program list).
+    cache_tried: bool,
     loading: bool,
     error: Option<String>,
     tx: Sender<Msg>,
@@ -54,6 +56,7 @@ impl Default for DbState {
             filter: String::new(),
             type_sel: None,
             size_sel: None,
+            cache_tried: false,
             selected: None,
             photos: HashMap::new(),
             big: None,
@@ -645,6 +648,29 @@ impl App {
                 self.say(ctx, format!("In slot {} now, not sent yet – compare it with the label on your cell, then press ‘Send’ or ‘Start’", s + 1));
             }
         }
+    }
+}
+
+impl App {
+    /// Who shared this program, when it is a community program: it came from the community
+    /// database, or the database (as far as it is loaded) holds a program with the same settings.
+    /// The saved copy of the database, for the badge in the program list before the Community
+    /// tab was opened (no download).
+    pub(super) fn db_cached_once(&mut self) {
+        if !self.db.cache_tried {
+            self.db.cache_tried = true;
+            if self.db.index.is_none() {
+                self.db.index = celldb::load_cached();
+            }
+        }
+    }
+
+    pub(super) fn community_by(&self, s: &Saved) -> Option<String> {
+        if let Some(o) = &s.origin {
+            return Some(o.by.clone());
+        }
+        let idx = self.db.index.as_ref()?;
+        idx.cells.iter().flat_map(|c| &c.programs).find(|p| p.program == s.program).map(|p| p.by.clone())
     }
 }
 
