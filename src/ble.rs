@@ -4,8 +4,8 @@
 //! used here are ESTIMATED. Only reading live status is done
 //! over this link; programs and start/stop stay on USB until the layout is confirmed.
 
-use btleplug::api::{Central, CentralState, Characteristic, Manager as _, Peripheral as _, ScanFilter, WriteType};
-use btleplug::platform::{Manager, Peripheral};
+use btleplug::api::{Central, CentralEvent, CentralState, Characteristic, Manager as _, Peripheral as _, ScanFilter, WriteType};
+use btleplug::platform::{Adapter, Manager, Peripheral, PeripheralId};
 use futures::StreamExt;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver};
@@ -46,17 +46,36 @@ async fn wait_powered(adapter: &btleplug::platform::Adapter) -> CentralState {
     st
 }
 
+/// The one Bluetooth adapter of this process. btleplug starts a CoreBluetooth thread for
+/// every `Manager` and never stops it, so making a new one per connection attempt leaked a
+/// thread (and a CoreBluetooth manager) every few seconds while the charger was off.
+static ADAPTER: tokio::sync::OnceCell<Adapter> = tokio::sync::OnceCell::const_new();
+
+async fn adapter() -> Result<Adapter, String> {
+    ADAPTER
+        .get_or_try_init(|| async {
+            let manager = Manager::new().await.map_err(|e| format!("Bluetooth not available: {e}"))?;
+            manager.adapters().await.map_err(|e| e.to_string())?.into_iter().next().ok_or_else(|| "No Bluetooth adapter found".to_string())
+        })
+        .await
+        .cloned()
+}
+
+/// The peripheral an advertisement event is about.
+fn advertiser(ev: CentralEvent) -> Option<PeripheralId> {
+    match ev {
+        CentralEvent::DeviceDiscovered(id) | CentralEvent::DeviceUpdated(id) => Some(id),
+        CentralEvent::ManufacturerDataAdvertisement { id, .. }
+        | CentralEvent::ServiceDataAdvertisement { id, .. }
+        | CentralEvent::ServicesAdvertisement { id, .. } => Some(id),
+        _ => None,
+    }
+}
+
 /// Scan for up to `scan` and connect to the first charger found.
 pub fn connect(rt: &Runtime, scan: Duration) -> Result<Ble, String> {
     rt.block_on(async {
-        let manager = Manager::new().await.map_err(|e| format!("Bluetooth not available: {e}"))?;
-        let adapter = manager
-            .adapters()
-            .await
-            .map_err(|e| e.to_string())?
-            .into_iter()
-            .next()
-            .ok_or("No Bluetooth adapter found")?;
+        let adapter = adapter().await?;
         match wait_powered(&adapter).await {
             CentralState::PoweredOn => {}
             CentralState::PoweredOff => return Err("Bluetooth is turned off on this Mac".into()),
@@ -64,25 +83,41 @@ pub fn connect(rt: &Runtime, scan: Duration) -> Result<Ble, String> {
                 return Err("Bluetooth is not available – allow MC3000 Monitor in System Settings › Privacy & Security › Bluetooth".into())
             }
         }
+        // The adapter is kept, and it remembers every device it ever saw: only a device that
+        // advertises during this scan counts, so a charger that was switched off is not "found".
+        let mut events = adapter.events().await.map_err(|e| e.to_string())?;
         adapter.start_scan(ScanFilter::default()).await.map_err(|e| format!("Scan failed: {e}"))?;
         let deadline = tokio::time::Instant::now() + scan;
         let mut found: Option<(Peripheral, String)> = None;
-        while found.is_none() && tokio::time::Instant::now() < deadline {
-            tokio::time::sleep(Duration::from_millis(400)).await;
-            for p in adapter.peripherals().await.unwrap_or_default() {
-                if let Ok(Some(props)) = p.properties().await {
-                    let name = props.local_name.clone().unwrap_or_default();
-                    if looks_like_charger(&name, &props.services) {
-                        found = Some((p, if name.is_empty() { "MC3000".into() } else { name }));
-                        break;
-                    }
+        while found.is_none() {
+            let Ok(Some(ev)) = tokio::time::timeout_at(deadline, events.next()).await else { break };
+            let Some(id) = advertiser(ev) else { continue };
+            let Ok(p) = adapter.peripheral(&id).await else { continue };
+            if let Ok(Some(props)) = p.properties().await {
+                let name = props.local_name.clone().unwrap_or_default();
+                if looks_like_charger(&name, &props.services) {
+                    found = Some((p, if name.is_empty() { "MC3000".into() } else { name }));
                 }
             }
         }
+        drop(events);
         let _ = adapter.stop_scan().await;
         let (peripheral, name) = found.ok_or("No MC3000 found via Bluetooth")?;
-        peripheral.connect().await.map_err(|e| format!("Connect failed: {e}"))?;
-        peripheral.discover_services().await.map_err(|e| format!("Reading services failed: {e}"))?;
+        // CoreBluetooth never gives up on a connect by itself.
+        match tokio::time::timeout(Duration::from_secs(6), peripheral.connect()).await {
+            Ok(r) => r.map_err(|e| format!("Connect failed: {e}"))?,
+            Err(_) => {
+                let _ = tokio::time::timeout(Duration::from_secs(2), peripheral.disconnect()).await;
+                return Err("Connect failed: no answer (timed out)".into());
+            }
+        }
+        match tokio::time::timeout(Duration::from_secs(6), peripheral.discover_services()).await {
+            Ok(r) => r.map_err(|e| format!("Reading services failed: {e}"))?,
+            Err(_) => {
+                let _ = tokio::time::timeout(Duration::from_secs(2), peripheral.disconnect()).await;
+                return Err("Reading services failed: no answer (timed out)".into());
+            }
+        }
         let ch = peripheral
             .characteristics()
             .into_iter()
@@ -219,4 +254,25 @@ pub fn diagnose(out: &std::path::Path, probes: &[(u8, u8)]) {
 
 fn hexs(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02X}")).collect::<Vec<_>>().join(" ")
+}
+
+#[cfg(test)]
+mod leak_tests {
+    /// Repeated scans must not start a new CoreBluetooth thread each time. Needs Bluetooth.
+    #[test]
+    #[ignore]
+    fn repeated_scans_keep_one_bluetooth_thread() {
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap();
+        let threads = || {
+            let out = std::process::Command::new("ps").args(["-M", "-p", &std::process::id().to_string()]).output().unwrap();
+            String::from_utf8_lossy(&out.stdout).lines().count()
+        };
+        let _ = super::connect(&rt, std::time::Duration::from_millis(300)).map(|b| b.disconnect(&rt));
+        let before = threads();
+        for _ in 0..8 {
+            let _ = super::connect(&rt, std::time::Duration::from_millis(300)).map(|b| b.disconnect(&rt));
+        }
+        let after = threads();
+        assert!(after <= before + 1, "threads grew from {before} to {after}");
+    }
 }
